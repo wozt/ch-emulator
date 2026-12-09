@@ -4,7 +4,7 @@ from unittest.mock import patch
 from tools import smoke_m7322, smoke_mstar
 
 
-def payload(ext=False, switch=False, config=False, bus=False, storage=False):
+def payload(ext=False, switch=False, config=False, bus=False, storage=False, multiblock=False):
     words = [0xe3020600, 0xe3410f22]
     def write(off, val):
         words.extend([0xe3001000 | ((val & 0xf000) << 4) | (val & 0xfff),
@@ -127,6 +127,24 @@ def payload(ext=False, switch=False, config=False, bus=False, storage=False):
         words.extend([0xe3000000, 0xe3420010,
                       0xe5d02000, 0xe352005a, 0x1afffffe,
                       0xe5d02200, 0xe35200a5, 0x1afffffe])
+    if multiblock:
+        write(0x0c, 0x3d38)
+        write(0x10, 0x0462)
+        write(0x14, 31744)
+        write(0x18, 0)
+        write(0x20, 62)
+        write(0x24, 512)
+        cmd(23, 0x8000003e, 6)
+        write(0x80, 0x52)
+        write(0x84, 0)
+        write(0x88, 1)
+        write(0x30, 0x4e)
+        check(0, 3)
+        write(0, 3)
+        # Compare every byte against the known 0x5a pattern.
+        words.extend([0xe3030d38, 0xe3420462, 0xe3071c00,
+                      0xe4d02001, 0xe352005a, 0x1afffffe,
+                      0xe2511001, 0x1afffffa])
     return struct.pack('<' + 'I' * len(words), *words) + smoke_m7322.payload()
 
 

@@ -5,6 +5,7 @@
 #include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "crypto/cipher.h"
 #include "hw/boards.h"
 #include "hw/sysbus.h"
 #include "hw/intc/arm_gic.h"
@@ -153,6 +154,12 @@ static bool ch_sample_read(ChReadSample *slots, hwaddr offset,
 static ChReadSample ch_riu_samples[256], ch_xiu_samples[256];
 static ChReadSample ch_riu_writes[256], ch_xiu_writes[256];
 
+/* Conservatively redact the entire candidate crypto material window. */
+static bool ch_crypto_sensitive(hwaddr offset, unsigned size)
+{
+    return offset < 0x2479d8 && offset + size > 0x247980;
+}
+
 /* Stateful experimental aperture; no silicon reset values are assumed. */
 static uint64_t ch_riu_state_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -162,6 +169,9 @@ static uint64_t ch_riu_state_read(void *opaque, hwaddr offset, unsigned size)
 
     for (i = 0; i < size; i++) {
         value |= (uint64_t)regs[offset + i] << (8 * i);
+    }
+    if (ch_crypto_sensitive(offset, size)) {
+        return value;
     }
     if (ch_sample_read(ch_riu_samples, offset, size, value)) {
         qemu_log_mask(LOG_UNIMP, "ch-riu-state: read offset=0x%" HWADDR_PRIx
@@ -178,6 +188,9 @@ static void ch_riu_state_write(void *opaque, hwaddr offset, uint64_t value,
 
     for (i = 0; i < size; i++) {
         regs[offset + i] = value >> (8 * i);
+    }
+    if (ch_crypto_sensitive(offset, size)) {
+        return;
     }
     if (ch_sample_read(ch_riu_writes, offset, size, value)) {
         ch_riu_write(NULL, offset, value, size);
@@ -266,7 +279,7 @@ static void ch_ext_reset(void)
     ch_emmc_reliable_write = false;
 }
 
-static uint16_t ch_fcie_reg(uint8_t *regs, unsigned off)
+static uint16_t ch_fcie_reg(const uint8_t *regs, unsigned off)
 {
     return regs[off] | ((uint16_t)regs[off + 1] << 8);
 }
@@ -306,13 +319,20 @@ static bool ch_fcie_read_dma(uint8_t *regs, uint8_t cmd, uint32_t lba)
     g_autofree uint8_t *data = NULL;
     qemu_log_mask(LOG_UNIMP, "ch-fcie: read CMD%u LBA=%u blocks=%u DMA=0x%08" PRIx64 " len=%u\n",
                   cmd, lba, blocks, addr, len);
+    /* Vendor firmware sets Reliable Write even before CMD18. It has
+     * no effect on a read-only transfer; retain all DMA bounds checks. */
     if (ch_emmc_fd < 0 || !blocks || (cmd == 17 && blocks != 1) ||
-        (cmd == 18 && (ch_emmc_reliable_write ||
-                       (ch_emmc_block_count && blocks != ch_emmc_block_count))) ||
+        (cmd == 18 && ch_emmc_block_count && blocks != ch_emmc_block_count) ||
         ch_fcie_reg(regs, 0x222624) != 512 || len != blocks * 512u ||
         (regs[0x222608] & 0x0c) || addr > ch_miu0_size ||
         len > ch_miu0_size - addr || lba >= ch_emmc_sectors ||
         blocks > ch_emmc_sectors - lba || (ch_ext_csd[179] & 7)) {
+        qemu_log_mask(LOG_UNIMP, "ch-fcie: DMA validation failed fd=%d expected_blocks=%u block_size=%u miu_sel=0x%x ram=%" PRIu64 " sectors=%" PRIu64 " partition=%u\n",
+                      ch_emmc_fd, (unsigned)ch_emmc_block_count,
+                      (unsigned)ch_fcie_reg(regs, 0x222624),
+                      (unsigned)(regs[0x222608] & 0x0c),
+                      (uint64_t)ch_miu0_size, (uint64_t)ch_emmc_sectors,
+                      (unsigned)(ch_ext_csd[179] & 7));
         return false;
     }
     data = g_malloc(len);
@@ -504,6 +524,69 @@ static void ch_fcie_command(uint8_t *regs)
                   ch_ext_csd[183], ch_ext_csd[185]);
 }
 
+/* Observed register layout, not yet a functional crypto engine. */
+static uint32_t ch_aes_pair(const uint8_t *regs, hwaddr offset)
+{
+    return (uint32_t)ch_fcie_reg(regs, offset) |
+           ((uint32_t)ch_fcie_reg(regs, offset + 4) << 16);
+}
+
+static void ch_aes_observe(uint8_t *regs)
+{
+    uint32_t src = ch_aes_pair(regs, 0x247948);
+    uint32_t len = ch_aes_pair(regs, 0x247950);
+    uint32_t dst = ch_aes_pair(regs, 0x247958);
+    uint32_t end = ch_aes_pair(regs, 0x247960);
+    bool valid = len && !(len & 15) && src < ch_miu0_size &&
+                 dst < ch_miu0_size && len <= ch_miu0_size - src &&
+                 len <= ch_miu0_size - dst &&
+                 (uint64_t)dst + len - 1 == end;
+
+    qemu_log_mask(LOG_UNIMP,
+                  "ch-aesdma: observed start ctrl=0x%04x mode=0x%04x "
+                  "src=0x%08" PRIx32 " dst=0x%08" PRIx32
+                  " len=%" PRIu32 " end=0x%08" PRIx32
+                  " bounds=%s (not executed)\n",
+                  ch_fcie_reg(regs, 0x247940),
+                  ch_fcie_reg(regs, 0x247944), src, dst, len, end,
+                  valid ? "valid" : "invalid");
+
+    /* Experimental software-key layout only. Never assume a hardware key
+     * selector or signal an unverified hardware completion bit. */
+    if (!valid || len > 16 * 1024 * 1024 ||
+        ch_fcie_reg(regs, 0x247944) != 0x0300 ||
+        ch_fcie_reg(regs, 0x247940) != 0x0101 ||
+        ch_fcie_reg(regs, 0x247978) != 0 ||
+        ch_fcie_reg(regs, 0x24797c) != 0 ||
+        !g_getenv("CH_AES_EXPERIMENTAL")) {
+        return;
+    }
+    uint8_t key[16];
+    for (unsigned i = 0; i < 8; i++) {
+        uint16_t word = ch_fcie_reg(regs, 0x247980 + i * 4);
+        key[2 * i] = word;
+        key[2 * i + 1] = word >> 8;
+    }
+    Error *err = NULL;
+    QCryptoCipher *cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_128,
+                                               QCRYPTO_CIPHER_MODE_ECB,
+                                               key, sizeof(key), &err);
+    g_autofree uint8_t *input = g_malloc(len);
+    g_autofree uint8_t *output = g_malloc(len);
+    bool ok = cipher &&
+        address_space_read(&address_space_memory, 0x20000000ULL + src,
+                           MEMTXATTRS_UNSPECIFIED, input, len) == MEMTX_OK &&
+        qcrypto_cipher_decrypt(cipher, input, output, len, &err) == 0 &&
+        address_space_write(&address_space_memory, 0x20000000ULL + dst,
+                            MEMTXATTRS_UNSPECIFIED, output, len) == MEMTX_OK;
+    if (cipher) {
+        qcrypto_cipher_free(cipher);
+    }
+    error_free(err);
+    qemu_log_mask(LOG_UNIMP, "ch-aesdma: experimental ECB %s; status unchanged\n",
+                  ok ? "computed" : "failed");
+}
+
 static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                               unsigned size)
 {
@@ -516,6 +599,10 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
     unsigned i;
 
     ch_riu_state_write(opaque, offset, value, size);
+    if (offset <= 0x247940 && offset + size > 0x247940 &&
+        (regs[0x247940] & 1)) {
+        ch_aes_observe(regs);
+    }
     /* Event bits are hardware-owned; guest writes only acknowledge them. */
     for (i = 0; i < size; i++) {
         hwaddr a = offset + i;
