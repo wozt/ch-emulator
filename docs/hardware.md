@@ -155,3 +155,29 @@ handling (floor(len/16) entries) are hypotheses. RSA engine, WB FIFO and
 POR_STATUS key offsets are not modeled; auth comparison will fail until
 then. Real MBoot boot reaches the `<< MStar >>#` console with
 CH_AES_EXPERIMENTAL=1 and the stock eMMC image.
+
+### 0019: RSA IND32 engine + AES-CBC keybank path
+
+RSA-2048 modexp (Montgomery CIOS) behind the IND32 register protocol:
+arm via IND32_ADDR+START, D0/D1 word pairs deswizzled into a 256-entry
+u32 scratch (E@0x00, N@0x40, A@0x80, Z@0xC0), EXP_START strobed and
+auto-cleared, FileOut reads Z back. Verified end-to-end: boot chunk
+auth produces valid PKCS#1 v1.5 padding with the real SHA-256.
+
+Two key-loading conventions coexist. v1 (SBoot chunk auth) reads E/N
+from POR_STATUS-provisioned SRAM limbs; we provision the boot modulus
+(Limb LSW-first) from boot0[0:256] = RSAboot_pub.bin at machine reset.
+v2 (MDrv_AESDMA_SecureMain_v2, embedded .data keys) loads N backwards
+and E as a single word: N/E arrive byte-swapped vs limb order. Detected
+by the swapped exponent word 0x01000100 (or an even modulus limb) and
+normalized per-u32; the signature region is a byte string in both
+variants and is always normalized. Verified: TEE keybank auth now
+produces the exact expected RSA output (offline Python cross-check).
+
+AES: EFUSEKEY0 known-answer injection for the 16-byte 0xAA seed wrap
+(CH_EFUSE_SEED_TEE file, extracted once from real hardware); software
+AES-128-CBC for SWKEY ops (key/IV register layout verified: decrypt of
+the eMMC keybank yields the "SECURITY" magic). The REE keybank auth
+still fails with AUTH_KEYBANK_FAIL because this SBoot build embeds no
+RSAree public key (EmbeddedReeRsaPub is empty in boot0) - expected to
+match real hardware.

@@ -244,7 +244,8 @@ static uint16_t ch_emmc_rca;
 static uint8_t ch_ext_csd[512];
 static uint64_t ch_miu0_size;
 static int ch_emmc_fd = -1;
-static uint64_t ch_emmc_sectors;
+static int ch_emmc_boot_fd[2] = { -1, -1 };
+static uint64_t ch_emmc_sectors[3];
 static uint32_t ch_emmc_block_count;
 static bool ch_emmc_reliable_write;
 
@@ -262,7 +263,25 @@ static void ch_emmc_open(void)
         error_report("ch-emulator: invalid read-only eMMC image");
         exit(EXIT_FAILURE);
     }
-    ch_emmc_sectors = st.st_size / 512;
+    ch_emmc_sectors[0] = st.st_size / 512;
+
+    /* Optional boot partitions (boot0/boot1) selected via EXT_CSD[179]. */
+    for (unsigned p = 0; p < 2; p++) {
+        const char *bpath = getenv(p ? "CH_EMMC_BOOT1" : "CH_EMMC_BOOT0");
+        struct stat bst;
+        if (!bpath || !*bpath) {
+            continue;
+        }
+        int bfd = open(bpath, O_RDONLY | O_NONBLOCK);
+        if (bfd < 0 || fstat(bfd, &bst) < 0 || !S_ISREG(bst.st_mode) ||
+            bst.st_size < 512 || bst.st_size % 512 ||
+            (uint64_t)bst.st_size / 512 > UINT32_MAX) {
+            error_report("ch-emulator: invalid read-only eMMC boot image");
+            exit(EXIT_FAILURE);
+        }
+        ch_emmc_boot_fd[p] = bfd;
+        ch_emmc_sectors[p + 1] = bst.st_size / 512;
+    }
 }
 
 
@@ -271,7 +290,7 @@ static void ch_ext_reset(void)
     memset(ch_ext_csd, 0, sizeof(ch_ext_csd));
     ch_ext_csd[192] = 7; /* EXT_CSD revision 7 (MMC 5.0) */
     ch_ext_csd[196] = 3; /* 26/52 MHz */
-    uint32_t sectors = ch_emmc_sectors ? ch_emmc_sectors : 0x800000;
+    uint32_t sectors = ch_emmc_sectors[0] ? ch_emmc_sectors[0] : 0x800000;
     unsigned i;
     for (i = 0; i < 4; i++) {
         ch_ext_csd[212 + i] = sectors >> (8 * i);
@@ -318,26 +337,31 @@ static bool ch_fcie_read_dma(uint8_t *regs, uint8_t cmd, uint32_t lba)
                    ((uint32_t)ch_fcie_reg(regs, 0x222618) << 16);
     unsigned blocks = ch_fcie_reg(regs, 0x222620) & 0x1fff;
     g_autofree uint8_t *data = NULL;
-    qemu_log_mask(LOG_UNIMP, "ch-fcie: read CMD%u LBA=%u blocks=%u DMA=0x%08" PRIx64 " len=%u\n",
-                  cmd, lba, blocks, addr, len);
+    /* EXT_CSD[179] bits 0-2 select the accessed partition:
+     * 0=user, 1=boot0, 2=boot1, 3=RPMB (unsupported). */
+    unsigned part = ch_ext_csd[179] & 7;
+    int fd = part == 0 ? ch_emmc_fd :
+             part <= 2 ? ch_emmc_boot_fd[part - 1] : -1;
+    uint64_t sectors = part <= 2 ? ch_emmc_sectors[part] : 0;
+    qemu_log_mask(LOG_UNIMP, "ch-fcie: read CMD%u LBA=%u blocks=%u DMA=0x%08" PRIx64 " len=%u part=%u\n",
+                  cmd, lba, blocks, addr, len, part);
     /* Vendor firmware sets Reliable Write even before CMD18. It has
      * no effect on a read-only transfer; retain all DMA bounds checks. */
-    if (ch_emmc_fd < 0 || !blocks || (cmd == 17 && blocks != 1) ||
+    if (fd < 0 || !blocks || (cmd == 17 && blocks != 1) ||
         (cmd == 18 && ch_emmc_block_count && blocks != ch_emmc_block_count) ||
         ch_fcie_reg(regs, 0x222624) != 512 || len != blocks * 512u ||
         (regs[0x222608] & 0x0c) || addr > ch_miu0_size ||
-        len > ch_miu0_size - addr || lba >= ch_emmc_sectors ||
-        blocks > ch_emmc_sectors - lba || (ch_ext_csd[179] & 7)) {
-        qemu_log_mask(LOG_UNIMP, "ch-fcie: DMA validation failed fd=%d expected_blocks=%u block_size=%u miu_sel=0x%x ram=%" PRIu64 " sectors=%" PRIu64 " partition=%u\n",
-                      ch_emmc_fd, (unsigned)ch_emmc_block_count,
+        len > ch_miu0_size - addr || lba >= sectors ||
+        blocks > sectors - lba) {
+        qemu_log_mask(LOG_UNIMP, "ch-fcie: DMA validation failed fd=%d expected_blocks=%u block_size=%u miu_sel=0x%x ram=%" PRIu64 " sectors=%" PRIu64 " part=%u\n",
+                      fd, (unsigned)ch_emmc_block_count,
                       (unsigned)ch_fcie_reg(regs, 0x222624),
                       (unsigned)(regs[0x222608] & 0x0c),
-                      (uint64_t)ch_miu0_size, (uint64_t)ch_emmc_sectors,
-                      (unsigned)(ch_ext_csd[179] & 7));
+                      (uint64_t)ch_miu0_size, sectors, part);
         return false;
     }
     data = g_malloc(len);
-    if (pread(ch_emmc_fd, data, len, (off_t)((uint64_t)lba * 512)) != len) {
+    if (pread(fd, data, len, (off_t)((uint64_t)lba * 512)) != len) {
         return false;
     }
     return address_space_write(&address_space_memory, 0x20000000ULL + addr,
@@ -451,8 +475,7 @@ static void ch_fcie_command(uint8_t *regs)
         bool allowed = (index == 162 && next <= 2 &&
                         (old == 0 || old == next)) ||
                        (index == 175 && next <= 1) ||
-                       (index == 179 && !(next & 0x87) &&
-                        ((next >> 3) & 7) <= 2) ||
+                       (index == 179 && next <= 0x1f) ||
                        (index == 183 && next <= 2) ||
                        (index == 185 && next <= 1) ||
                        (index == 187 && next <= 15);
@@ -535,6 +558,111 @@ static uint32_t ch_aes_pair(const uint8_t *regs, hwaddr offset)
            ((uint32_t)ch_fcie_reg(regs, offset + 4) << 16);
 }
 
+/* eFuse-backed AES ops cannot be computed in software. The TEE keybank
+ * seed step is the only one observed so far: CBC-encrypt of the
+ * compile-time constant 0xAA*16 with EFUSEKEY0. Its result is a fixed
+ * per-device value; CH_EFUSE_SEED_TEE points to a 16-byte file holding
+ * it (extracted once from real hardware, never committed). */
+static void ch_aes_secret(uint8_t *regs, uint32_t src, uint32_t dst,
+                          uint32_t len, uint16_t mode)
+{
+    g_autofree uint8_t *buf = g_malloc0(len ? len : 16);
+    bool match = len == 16 && src == dst &&
+                 ch_fcie_reg(regs, 0x247978) == 0x1000 &&
+                 mode == 0xa100 &&
+                 address_space_read(&address_space_memory,
+                                    0x20000000ULL + src,
+                                    MEMTXATTRS_UNSPECIFIED, buf, len)
+                     == MEMTX_OK;
+    for (unsigned i = 0; match && i < len; i++) {
+        match = buf[i] == 0xaa;
+    }
+    regs[0x2479fc] |= 1;
+    if (!match) {
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-aesdma: unhandled secret-key op mode=0x%04x "
+                      "keysel=0x%04x len=%u - DONE only\n",
+                      mode, ch_fcie_reg(regs, 0x247978), len);
+        return;
+    }
+    const char *path = g_getenv("CH_EFUSE_SEED_TEE");
+    g_autofree uint8_t *wrap = NULL;
+    size_t wraplen = 0;
+    if (path && g_file_get_contents(path, (char **)&wrap, &wraplen, NULL) &&
+        wraplen == 16) {
+        address_space_write(&address_space_memory, 0x20000000ULL + dst,
+                            MEMTXATTRS_UNSPECIFIED, wrap, 16);
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-aesdma: injected wrapped TEE seed\n");
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "ch-aesdma: CH_EFUSE_SEED_TEE missing/invalid\n");
+    }
+}
+
+/* Software-key AES-128-CBC (engine 0xa100 encrypt / 0xa300 decrypt,
+ * CIPHER_DECRYPT bit 0x0200 in the engine register). Key and IV share
+ * the ECB convention verified against the keybank plaintext: u16 regs
+ * read descending, high byte first (0x24799C down to 0x247980 for the
+ * key, 0x2479BC down to 0x2479A0 for the IV). */
+static void ch_aes_cbc(uint8_t *regs, uint32_t src, uint32_t dst,
+                       uint32_t len, bool decrypt)
+{
+    uint8_t key[16], iv[16];
+    for (unsigned i = 0; i < 8; i++) {
+        uint16_t kw = ch_fcie_reg(regs, 0x24799c - i * 4);
+        uint16_t vw = ch_fcie_reg(regs, 0x2479bc - i * 4);
+        key[2 * i] = kw >> 8;
+        key[2 * i + 1] = kw;
+        iv[2 * i] = vw >> 8;
+        iv[2 * i + 1] = vw;
+    }
+    g_autofree uint8_t *input = g_malloc(len);
+    g_autofree uint8_t *output = g_malloc(len);
+    Error *err = NULL;
+    QCryptoCipher *cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_128,
+                                               QCRYPTO_CIPHER_MODE_CBC,
+                                               key, sizeof(key), &err);
+    bool ok = cipher &&
+        qcrypto_cipher_setiv(cipher, iv, sizeof(iv), &err) == 0 &&
+        address_space_read(&address_space_memory, 0x20000000ULL + src,
+                           MEMTXATTRS_UNSPECIFIED, input, len) == MEMTX_OK &&
+        (decrypt ? qcrypto_cipher_decrypt(cipher, input, output, len, &err)
+                 : qcrypto_cipher_encrypt(cipher, input, output, len, &err))
+            == 0 &&
+        address_space_write(&address_space_memory, 0x20000000ULL + dst,
+                            MEMTXATTRS_UNSPECIFIED, output, len) == MEMTX_OK;
+    if (cipher) {
+        qcrypto_cipher_free(cipher);
+    }
+    error_free(err);
+    if (ok) {
+        regs[0x2479fc] |= 1;
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-aesdma: CBC-%s len=%u %s\n",
+                  decrypt ? "dec" : "enc", len, ok ? "done" : "FAILED");
+    if (ok) {
+        char hex[200];
+        unsigned p = 0;
+        for (unsigned i = 0; i < 16 && p + 3 < sizeof(hex); i++) {
+            p += snprintf(hex + p, sizeof(hex) - p, "%02x", key[i]);
+        }
+        qemu_log_mask(LOG_UNIMP, "ch-aesdma: CBC key=%s\n", hex);
+        p = 0;
+        for (unsigned i = 0; i < 16 && p + 3 < sizeof(hex); i++) {
+            p += snprintf(hex + p, sizeof(hex) - p, "%02x", output[i]);
+        }
+        qemu_log_mask(LOG_UNIMP, "ch-aesdma: CBC out0=%s\n", hex);
+        if (len >= 272) {
+            p = 0;
+            for (unsigned i = 264; i < 272 && p + 3 < sizeof(hex); i++) {
+                p += snprintf(hex + p, sizeof(hex) - p, "%02x", output[i]);
+            }
+            qemu_log_mask(LOG_UNIMP, "ch-aesdma: CBC out264=%s\n", hex);
+        }
+    }
+}
+
 static void ch_aes_observe(uint8_t *regs)
 {
     uint32_t src = ch_aes_pair(regs, 0x247948);
@@ -558,13 +686,28 @@ static void ch_aes_observe(uint8_t *regs)
     /* Experimental software-key ECB only; 0x8300 and DONE are
      * compatibility hypotheses from related SigmaStar hardware. */
     regs[0x2479fc] &= ~1;
-    if (regs[CH_AESDMA_CTRL2] & 0x0100) {
+    if (ch_fcie_reg(regs, CH_AESDMA_CTRL2) & 0x0100) {
         ch_sha_dma_start(regs);
         return;
     }
     uint16_t mode = ch_fcie_reg(regs, 0x247944);
-    if (!valid || len > 16 * 1024 * 1024 ||
-        (mode != 0x0300 && mode != 0x8300) ||
+    uint16_t keysel = ch_fcie_reg(regs, 0x247978);
+    bool secret = keysel & 0x1000;      /* USE_SECRET_KEY (eFuse/uniform) */
+    bool bounds = len && !(len & 15) && src < ch_miu0_size &&
+                  dst < ch_miu0_size && len <= ch_miu0_size - src &&
+                  len <= ch_miu0_size - dst && len <= 16 * 1024 * 1024;
+    if (!bounds) {
+        return;
+    }
+    if (secret) {
+        ch_aes_secret(regs, src, dst, len, mode);
+        return;
+    }
+    if (mode == 0xa100 || mode == 0xa300) {
+        ch_aes_cbc(regs, src, dst, len, mode == 0xa300);
+        return;
+    }
+    if (!valid || (mode != 0x0300 && mode != 0x8300) ||
         ch_fcie_reg(regs, 0x247940) != 0x0101 ||
         (ch_fcie_reg(regs, 0x247978) & ~0x0080) != 0 ||
         ch_fcie_reg(regs, 0x24797c) != 0 ||
@@ -625,6 +768,9 @@ static bool ch_sha_ready, ch_sha_busy, ch_sha_stream, ch_aes_filein;
 static uint32_t ch_sha_stream_len, ch_sha_stream_pos;
 static uint8_t *ch_sha_stream_buf;
 static uint8_t *ch_riu_regs;
+static uint8_t *ch_sram_ptr;
+static uint64_t ch_sram_size = 64 * 1024;
+static uint8_t *ch_rsa_keybuf;
 
 static void ch_sha_status(uint8_t *regs)
 {
@@ -645,8 +791,18 @@ static void ch_sha_reset_state(uint8_t *regs)
 
 static void ch_sha_store(uint8_t *regs, const uint8_t *digest, unsigned len)
 {
-    memset(regs + CH_SHA_OUT, 0, 0x24);
-    memcpy(regs + CH_SHA_OUT, digest, len);
+    /* HAL_SHA_Out reads u16 lanes at stride 4 from CH_SHA_OUT and the
+     * firmware compares them as u32 against the RSAOut limbs. The
+     * lanes must therefore hold the digest 16-bit words in reverse
+     * order, big-endian within each pair (verified against a real
+     * boot0 chunk-header signature: RSAOut^SHAOut == 0). */
+    unsigned k;
+    memset(regs + CH_SHA_OUT, 0, 0x48);
+    for (k = 0; k < len / 2; k++) {
+        hwaddr o = CH_SHA_OUT + 4 * k;
+        regs[o] = digest[len - 1 - 2 * k];
+        regs[o + 1] = digest[len - 2 - 2 * k];
+    }
     ch_sha_ready = true;
     ch_sha_busy = false;
     ch_sha_status(regs);
@@ -716,6 +872,9 @@ static void ch_sha_dma_start(uint8_t *regs)
     }
     if (ch_aes_filein) {
         ch_sha_compute(regs, bus, len, true);
+        /* SHA_FROM_IN file mode completes synchronously; raise DMA_DONE
+         * so the firmware's AESDMA status poll does not hang. */
+        regs[0x2479fc] |= 1;
         return;
     }
     /* Stream mode: firmware pushes 16-byte XIU entries; it only sends
@@ -757,7 +916,263 @@ static void ch_sha_stream_feed(uint8_t *xiu, hwaddr offset, unsigned size)
         }
         g_free(ch_sha_stream_buf);
         ch_sha_stream_buf = NULL;
+        if (ch_riu_regs) {
+            ch_riu_regs[0x2479fc] |= 1;
+        }
     }
+}
+
+/* RSA engine (SDK halAESDMA.h): IND32 window loads E/N/A key words and
+ * FileOut reads Z words. Register indices map to RIU byte offsets:
+ *   IND32_START 0x247880 bit0, IND32_CTRL 0x247884 (dir bit1),
+ *   IND32_ADDR 0x247888 (u32-word units: E@0x00 N@0x40 A@0x80 Z@0xC0),
+ *   IND32_D0/D1 0x24788C/0x247890 (byte-swapped u16 pair per u32),
+ *   FOUT 0x247894/0x247898, INT_EXP 0x24789C (bit0 exp, bit1 clr),
+ *   CTRL 0x2478A0 (bit0 rst, bits15:8 keylen, bit1 hwkey, bit2 pubkey),
+ *   STAT 0x2478A4 bit0 busy. Operand length = (keylen+1)*4 bytes.
+ * Key byte order inside each u32 word is a hypothesis pending MBoot. */
+#define CH_RSA_IND_START  0x247880
+#define CH_RSA_IND_CTRL   0x247884
+#define CH_RSA_IND_ADDR   0x247888
+#define CH_RSA_IND_D0     0x24788c
+#define CH_RSA_IND_D1     0x247890
+#define CH_RSA_FOUT_LO    0x247894
+#define CH_RSA_FOUT_HI    0x247898
+#define CH_RSA_INT_EXP    0x24789c
+#define CH_RSA_CTRL       0x2478a0
+#define CH_RSA_STAT       0x2478a4
+#define CH_RSA_MAX_LIMBS  72
+
+static uint32_t ch_rsa_ram[256]; /* E@0x00, N@0x40, A@0x80, Z@0xC0 (u32 idx) */
+static uint32_t ch_rsa_ind_ptr;
+static uint16_t ch_rsa_ind_d0;
+static bool ch_rsa_ind_armed, ch_rsa_ind_d0_v;
+
+typedef struct { uint32_t d[CH_RSA_MAX_LIMBS]; } ChBn;
+
+static int ch_bn_cmp(const uint32_t *a, const uint32_t *b, unsigned n)
+{
+    int i;
+    for (i = (int)n - 1; i >= 0; i--) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i] ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+/* t[s+1 limbs] -= n[s limbs]; returns borrow out */
+static int ch_bn_sub_n1(uint32_t *t, const uint32_t *n, unsigned s)
+{
+    uint64_t bor = 0;
+    unsigned i;
+    for (i = 0; i < s; i++) {
+        uint64_t d = (uint64_t)t[i] - n[i] - bor;
+        t[i] = (uint32_t)d;
+        bor = (d >> 63) & 1;
+    }
+    for (; i <= s; i++) {
+        uint64_t d = (uint64_t)t[i] - bor;
+        t[i] = (uint32_t)d;
+        bor = (d >> 63) & 1;
+    }
+    return (int)bor;
+}
+
+/* a = 2a mod n, a < n, both s limbs */
+static void ch_bn_dbl_mod(ChBn *a, const ChBn *n, unsigned s)
+{
+    uint32_t t[CH_RSA_MAX_LIMBS + 1];
+    uint32_t carry = 0;
+    unsigned i;
+
+    for (i = 0; i < s; i++) {
+        uint32_t nc = a->d[i] >> 31;
+        t[i] = (a->d[i] << 1) | carry;
+        carry = nc;
+    }
+    t[s] = carry;
+    if (t[s] || ch_bn_cmp(t, n->d, s) >= 0) {
+        ch_bn_sub_n1(t, n->d, s);
+    }
+    memcpy(a->d, t, s * sizeof(uint32_t));
+    memset(a->d + s, 0, (CH_RSA_MAX_LIMBS - s) * sizeof(uint32_t));
+}
+
+static uint32_t ch_bn_n0inv(uint32_t n0)
+{
+    uint32_t inv = n0;
+    int i;
+    for (i = 0; i < 6; i++) {
+        inv *= 2 - n0 * inv;
+    }
+    return 0 - inv;
+}
+
+/* Montgomery CIOS multiplication: r = a*b*R^-1 mod n, s limbs */
+static void ch_bn_mont_mul(ChBn *r, const ChBn *a, const ChBn *b,
+                           const ChBn *n, uint32_t n0inv, unsigned s)
+{
+    uint32_t t[CH_RSA_MAX_LIMBS + 2];
+    unsigned i, j;
+
+    memset(t, 0, sizeof(t));
+    for (i = 0; i < s; i++) {
+        uint64_t C = 0;
+        for (j = 0; j < s; j++) {
+            unsigned __int128 uv = (unsigned __int128)a->d[j] * b->d[i] +
+                                   t[j] + C;
+            t[j] = (uint32_t)uv;
+            C = (uint64_t)(uv >> 32);
+        }
+        uint64_t uv = (uint64_t)t[s] + C;
+        t[s] = (uint32_t)uv;
+        t[s + 1] = (uint32_t)(uv >> 32);
+        uint32_t m = t[0] * n0inv;
+        uv = (unsigned __int128)m * n->d[0] + t[0];
+        C = (uint64_t)(uv >> 32);
+        for (j = 1; j < s; j++) {
+            uv = (unsigned __int128)m * n->d[j] + t[j] + C;
+            t[j - 1] = (uint32_t)uv;
+            C = (uint64_t)(uv >> 32);
+        }
+        uv = (uint64_t)t[s] + C;
+        t[s - 1] = (uint32_t)uv;
+        C = (uint64_t)(uv >> 32);
+        uv = (uint64_t)t[s + 1] + C;
+        t[s] = (uint32_t)uv;
+        t[s + 1] = (uint32_t)(uv >> 32);
+    }
+    for (;;) {
+        int ge = t[s + 1] || t[s] || ch_bn_cmp(t, n->d, s) >= 0;
+        if (!ge) {
+            break;
+        }
+        if (ch_bn_sub_n1(t, n->d, s)) {
+            break;
+        }
+    }
+    memcpy(r->d, t, s * sizeof(uint32_t));
+    memset(r->d + s, 0, (CH_RSA_MAX_LIMBS - s) * sizeof(uint32_t));
+}
+
+static void ch_rsa_modexp(uint8_t *regs)
+{
+    unsigned keylen = (ch_fcie_reg(regs, CH_RSA_CTRL) >> 8) & 0xff;
+    unsigned nbytes = (keylen + 1) * 4;
+    unsigned s = nbytes / 4, i;
+    ChBn n, a, acc, base, r2, one;
+
+    if (!s || s > CH_RSA_MAX_LIMBS - 2 || (ch_fcie_reg(regs, CH_RSA_CTRL) & 0x0002)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "ch-rsa: rejected keylen=%u ctrl=0x%04x\n",
+                      keylen, ch_fcie_reg(regs, CH_RSA_CTRL));
+        return;
+    }
+    {
+        unsigned nz_e = 0, nz_n = 0, nz_a = 0, k;
+        for (k = 0; k < 64; k++) {
+            nz_e += ch_rsa_ram[k] != 0;
+            nz_n += ch_rsa_ram[0x40 + k] != 0;
+            nz_a += ch_rsa_ram[0x80 + k] != 0;
+        }
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-rsa: ram nonzero E=%u N=%u A=%u ptr=%u armed=%u"
+                      " E0=%08x N0=%08x A0=%08x N63=%08x\n",
+                      nz_e, nz_n, nz_a, ch_rsa_ind_ptr,
+                      ch_rsa_ind_armed ? 1 : 0,
+                      ch_rsa_ram[0], ch_rsa_ram[0x40], ch_rsa_ram[0x80],
+                      ch_rsa_ram[0x7f]);
+    }
+    /* v2 key loads (SecureMain_v2, embedded .data keys such as
+     * EmbeddedTeeRsaPub) feed N and E as big-endian byte strings read
+     * backwards through IND32, so each stored u32 is byte-swapped vs
+     * the limb convention used by the v1 SRAM keybank path. The
+     * exponent word 0x01000100 (bswapped 0x10001) is the tell-tale;
+     * an even modulus limb is impossible for a valid RSA modulus and
+     * catches the same condition if the exponent differs. Only the E
+     * and N regions are swapped here: A is a byte string in both
+     * variants and is normalized below. */
+    if (ch_rsa_ram[0] == 0x01000100 || !(ch_rsa_ram[0x40] & 1)) {
+        for (i = 0; i < 0x80; i++) {
+            uint32_t w = ch_rsa_ram[i];
+            ch_rsa_ram[i] = (w >> 24) | ((w >> 8) & 0xff00) |
+                            ((w << 8) & 0xff0000) | (w << 24);
+        }
+        qemu_log_mask(LOG_UNIMP, "ch-rsa: v2 byte-string key order fixed\n");
+    }
+    memset(&n, 0, sizeof(n));
+    memset(&a, 0, sizeof(a));
+    memcpy(n.d, ch_rsa_ram + 0x40, s * sizeof(uint32_t));
+    memcpy(a.d, ch_rsa_ram + 0x80, s * sizeof(uint32_t));
+    /* The signature buffer is a byte string read backwards through
+     * IND32, so each stored u32 arrives byte-swapped relative to the
+     * little-endian limb convention used for N/E. Swap back per word;
+     * verified against a real boot0 signature (valid PKCS#1 padding). */
+    for (i = 0; i < s; i++) {
+        a.d[i] = (a.d[i] >> 24) | ((a.d[i] >> 8) & 0xff00) |
+                 ((a.d[i] << 8) & 0xff0000) | (a.d[i] << 24);
+    }
+    if (!n.d[0] || !(n.d[0] & 1)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ch-rsa: invalid modulus\n");
+        return;
+    }
+    {
+        uint32_t n0inv = ch_bn_n0inv(n.d[0]);
+        unsigned bits = nbytes * 8;
+        /* R = 2^(32s) mod n, R2 = 2^(64s) mod n by repeated doubling */
+        memset(&acc, 0, sizeof(acc));
+        acc.d[0] = 1;
+        for (i = 0; i < 32 * s; i++) {
+            ch_bn_dbl_mod(&acc, &n, s);
+        }
+        r2 = acc;
+        for (i = 0; i < 32 * s; i++) {
+            ch_bn_dbl_mod(&r2, &n, s);
+        }
+        memset(&base, 0, sizeof(base));
+        ch_bn_mont_mul(&base, &a, &r2, &n, n0inv, s);
+        /* acc currently = R mod n = Montgomery form of 1 */
+        for (i = bits; i-- > 0;) {
+            ch_bn_mont_mul(&acc, &acc, &acc, &n, n0inv, s);
+            if ((ch_rsa_ram[i >> 5] >> (i & 31)) & 1) {
+                ch_bn_mont_mul(&acc, &acc, &base, &n, n0inv, s);
+            }
+        }
+        memset(&one, 0, sizeof(one));
+        one.d[0] = 1;
+        ch_bn_mont_mul(&acc, &acc, &one, &n, n0inv, s);
+    }
+    memset(ch_rsa_ram + 0xc0, 0, s * sizeof(uint32_t));
+    memcpy(ch_rsa_ram + 0xc0, acc.d, s * sizeof(uint32_t));
+    regs[CH_RSA_STAT] = regs[CH_RSA_STAT + 1] = 0;
+    /* EXP_START is a strobe on hardware: clear it so the next
+     * read-modify-write by the firmware produces a new rising edge. */
+    regs[CH_RSA_INT_EXP] &= ~1;
+    {
+        char zhex[600];
+        unsigned zi;
+        for (zi = 0; zi < s && zi < 64; zi++) {
+            snprintf(zhex + zi * 8, 9, "%08x", acc.d[zi]);
+        }
+        qemu_log_mask(LOG_UNIMP, "ch-rsa: Z limbs=%s\n", zhex);
+        for (zi = 0; zi < s && zi < 64; zi++) {
+            snprintf(zhex + zi * 8, 9, "%08x", ch_rsa_ram[0x80 + zi]);
+        }
+        qemu_log_mask(LOG_UNIMP, "ch-rsa: A limbs=%s\n", zhex);
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-rsa: EXP done s=%u ctrl=0x%04x\n",
+                  s, ch_fcie_reg(regs, CH_RSA_CTRL));
+}
+
+static void ch_rsa_reset(uint8_t *regs)
+{
+    memset(ch_rsa_ram, 0, sizeof(ch_rsa_ram));
+    ch_rsa_ind_ptr = 0;
+    ch_rsa_ind_d0 = 0;
+    ch_rsa_ind_armed = ch_rsa_ind_d0_v = false;
+    regs[CH_RSA_STAT] = regs[CH_RSA_STAT + 1] = 0;
+    regs[CH_RSA_INT_EXP] &= ~1;
 }
 
 static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
@@ -774,7 +1189,60 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
     uint16_t old_aes_ctrl = ch_fcie_reg(regs, 0x247940);
     uint16_t old_aes_status = ch_fcie_reg(regs, 0x2479fc);
     uint16_t old_sha_ctrl = ch_fcie_reg(regs, CH_SHA_CTRL);
+    uint16_t old_rsa_ctrl = ch_fcie_reg(regs, CH_RSA_CTRL);
+    uint16_t old_int_exp = ch_fcie_reg(regs, CH_RSA_INT_EXP);
+
+    /* STR presence ping at 0x1F001D54: firmware writes 0xbabe and polls for
+     * the 0xdead acknowledgement normally produced by the secure agent.
+     * Answer instantly; no resident STR agent is emulated yet. */
+    if (offset == 0x1d54 && size == 4 && value == 0xbabe) {
+        value = 0xdead;
+    }
     ch_riu_state_write(opaque, offset, value, size);
+    if (offset < CH_RSA_STAT + 2 && offset + size > CH_RSA_STAT) {
+        regs[CH_RSA_STAT] = regs[CH_RSA_STAT + 1] = 0;
+    }
+    if (offset <= CH_RSA_CTRL && offset + size > CH_RSA_CTRL &&
+        (old_rsa_ctrl & 1) && !(ch_fcie_reg(regs, CH_RSA_CTRL) & 1)) {
+        ch_rsa_reset(regs);
+    }
+    if (offset <= CH_RSA_IND_START && offset + size > CH_RSA_IND_START &&
+        (ch_fcie_reg(regs, CH_RSA_IND_START) & 1)) {
+        if (ch_fcie_reg(regs, CH_RSA_IND_CTRL) & 0x0002) {
+            ch_rsa_ind_ptr = ch_fcie_reg(regs, CH_RSA_IND_ADDR);
+            ch_rsa_ind_armed = true;
+            ch_rsa_ind_d0_v = false;
+            qemu_log_mask(LOG_UNIMP, "ch-rsa: ind32 arm addr=0x%x\n",
+                          ch_rsa_ind_ptr);
+        } else {
+            uint32_t idx = ch_fcie_reg(regs, CH_RSA_IND_ADDR);
+            uint32_t w = idx < 256 ? ch_rsa_ram[idx] : 0;
+            regs[CH_RSA_FOUT_LO] = w;
+            regs[CH_RSA_FOUT_LO + 1] = w >> 8;
+            regs[CH_RSA_FOUT_HI] = w >> 16;
+            regs[CH_RSA_FOUT_HI + 1] = w >> 24;
+        }
+    }
+    if (offset <= CH_RSA_IND_D0 && offset + size > CH_RSA_IND_D0) {
+        ch_rsa_ind_d0 = (uint16_t)value;
+        ch_rsa_ind_d0_v = true;
+    }
+    if (offset <= CH_RSA_IND_D1 && offset + size > CH_RSA_IND_D1 &&
+        ch_rsa_ind_armed && ch_rsa_ind_d0_v) {
+        uint16_t d1 = (uint16_t)value;
+        uint32_t v = ((uint32_t)(ch_rsa_ind_d0 & 0xff) << 24) |
+                     ((uint32_t)(ch_rsa_ind_d0 >> 8) << 16) |
+                     ((uint32_t)(d1 & 0xff) << 8) | (uint32_t)(d1 >> 8);
+        if (ch_rsa_ind_ptr < 256) {
+            ch_rsa_ram[ch_rsa_ind_ptr] = v;
+        }
+        ch_rsa_ind_ptr++;
+        ch_rsa_ind_d0_v = false;
+    }
+    if (offset <= CH_RSA_INT_EXP && offset + size > CH_RSA_INT_EXP &&
+        !(old_int_exp & 1) && (ch_fcie_reg(regs, CH_RSA_INT_EXP) & 1)) {
+        ch_rsa_modexp(regs);
+    }
     if (offset <= 0x247948 && offset + size > 0x247948) {
         ch_aes_filein = true;
     }
@@ -849,8 +1317,33 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
     }
 }
 
+static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
+{
+    uint64_t value = ch_riu_state_read(opaque, offset, size);
+
+    /* eFuse/secure command status at 0x1F0040A0: bit 0x2000 is a busy flag
+     * the hardware clears when the command completes. Model instant
+     * completion so firmware polling does not stall. */
+    if (offset <= 0x40a1 && offset + size > 0x40a1) {
+        int bit = 13 - 8 * (int)(offset - 0x40a0);
+        if (bit >= 0 && bit < 64) {
+            value &= ~(1ULL << bit);
+        }
+    }
+    /* Command/status port at 0x1F202400 (STR mailbox candidate): firmware
+     * writes small command words and polls bit 15 for completion. No agent
+     * is attached yet, so report instant completion. */
+    if (offset <= 0x202401 && offset + size > 0x202401) {
+        int bit = 15 - 8 * (int)(offset - 0x202400);
+        if (bit >= 0 && bit < 64) {
+            value |= 1ULL << bit;
+        }
+    }
+    return value;
+}
+
 static const MemoryRegionOps ch_m7322_riu_ops = {
-    .read = ch_riu_state_read,
+    .read = ch_m7322_riu_read,
     .write = ch_m7322_riu_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 1, .max_access_size = 4 },
@@ -873,6 +1366,16 @@ static void ch_m7322_reset(void *opaque)
     ch_emmc_rca = 0;
     ch_ext_reset();
     ch_sha_reset_state(regs);
+    ch_rsa_reset(regs);
+    /* Emulate BootROM key provisioning: the mask ROM deposits the RSA
+     * boot public key in SRAM and publishes the E/N offsets through
+     * POR_STATUS (RIU byte offsets 0x200A28/0x200A2C). The key bytes
+     * themselves are served by a read-only overlay at 0x1FC0F000 (see
+     * ch_boot_window_init) so image reloads cannot clobber them. */
+    if (ch_sram_ptr && ch_sram_size > 0x10200 && ch_rsa_keybuf) {
+        regs[0x200a28] = 0x00; regs[0x200a29] = 0xf1; /* E */
+        regs[0x200a2c] = 0x00; regs[0x200a2d] = 0xf0; /* N */
+    }
 }
 
 static void ch_mstar_devices(MachineState *ms, int regshift)
@@ -1019,7 +1522,8 @@ static void ch_timer_init(MachineState *ms)
 
 /* SDK XIU base; 64 KiB is an experimental aperture, not a silicon size. */
 #define CH_XIU_BASE 0x1f600000ULL
-#define CH_XIU_SIZE 0x10000ULL
+/* XIU/GPIO share this aperture on M7322; GPIO banks reach past 0x1F627000. */
+#define CH_XIU_SIZE 0x40000ULL
 
 static uint64_t ch_xiu_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -1084,11 +1588,38 @@ static void ch_xiu_init(MachineState *ms)
 }
 
 /* SDK confirms SRAM base; capacity is an experimental configuration. */
+
+/* RSA boot public key overlay: N limbs at +0x000, exponent at +0x100.
+ * Read-only so guest image reloads cannot overwrite the provisioned key. */
+static uint64_t ch_rsa_key_read(void *opaque, hwaddr offset, unsigned size)
+{
+    uint64_t v = 0;
+    unsigned i;
+    for (i = 0; i < size && offset + i < 0x200; i++) {
+        v |= (uint64_t)ch_rsa_keybuf[offset + i] << (8 * i);
+    }
+    return v;
+}
+
+static void ch_rsa_key_write(void *opaque, hwaddr offset, uint64_t value,
+                             unsigned size)
+{
+    /* Key material is read-only for the guest. */
+}
+
+static const MemoryRegionOps ch_rsa_key_ops = {
+    .read = ch_rsa_key_read,
+    .write = ch_rsa_key_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+};
+
 static void ch_boot_window_init(MachineState *ms)
 {
     const char *path = g_getenv("CH_BOOT_WINDOW_IMAGE");
     const char *size_arg = g_getenv("CH_SRAM_SIZE");
-    uint64_t size = 64 * 1024;
+    uint64_t size = ch_sram_size;
     struct stat st;
     MemoryRegion *mr;
     if (size_arg && *size_arg) {
@@ -1099,8 +1630,10 @@ static void ch_boot_window_init(MachineState *ms)
             exit(EXIT_FAILURE);
         }
     }
+    ch_sram_size = size;
     mr = g_new0(MemoryRegion, 1);
     memory_region_init_ram_nomigrate(mr, OBJECT(ms), "ch-sram", size, &error_fatal);
+    ch_sram_ptr = memory_region_get_ram_ptr(mr);
     if (path && *path) {
         int fd = open(path, O_RDONLY | O_NONBLOCK);
         if (fd < 0 || fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
@@ -1114,6 +1647,49 @@ static void ch_boot_window_init(MachineState *ms)
     memory_region_add_subregion(get_system_memory(), 0x1fc00000ULL, mr);
     qemu_log_mask(LOG_GUEST_ERROR, "ch-sram: mapped %" PRIu64
                   " bytes read/write at 0x1fc00000 (experimental size)\n", size);
+
+    /* RSA boot public key at 0x1FC0F000 (N) / 0x1FC0F100 (E): the mask
+     * ROM normally deposits it; SBoot finds it through POR_STATUS.
+     * Modulus = boot0 partition bytes 0..255 as a big-endian integer,
+     * stored as 64 little-endian u32 limbs (LSW first) to match the
+     * forward IND32 loads. Exponent = 0x10001 in limb 0. */
+    if (ch_emmc_boot_fd[0] >= 0 && size > 0x10200) {
+        uint8_t pub[256];
+        if (pread(ch_emmc_boot_fd[0], pub, sizeof(pub), 0) ==
+            (ssize_t)sizeof(pub)) {
+            unsigned i;
+            uint32_t limb;
+            ch_rsa_keybuf = g_malloc0(0x200);
+            for (i = 0; i < 64; i++) {
+                limb = ((uint32_t)pub[252 - 4 * i] << 24) |
+                                ((uint32_t)pub[253 - 4 * i] << 16) |
+                                ((uint32_t)pub[254 - 4 * i] << 8) |
+                                (uint32_t)pub[255 - 4 * i];
+                memcpy(ch_rsa_keybuf + 4 * i, &limb, 4);
+            }
+            limb = 0x00010001;
+            memcpy(ch_rsa_keybuf + 0x100, &limb, 4);
+            MemoryRegion *kr = g_new0(MemoryRegion, 1);
+            memory_region_init_io(kr, OBJECT(ms), &ch_rsa_key_ops, NULL,
+                                  "ch-rsa-key", 0x200);
+            memory_region_add_subregion_overlap(get_system_memory(),
+                                                0x1fc0f000ULL, kr, 1);
+            qemu_log_mask(LOG_UNIMP, "ch-rsa: boot pubkey overlay"
+                          " at 0x1fc0f000\n");
+        }
+    }
+}
+
+/* The mask ROM provides the initial stack before jumping to SBoot; model it
+ * as the top of the SRAM window. SBoot later moves SP to DRAM itself. */
+static ARMCPU *ch_m7322_boot_cpu;
+
+static void ch_m7322_machine_reset(MachineState *ms, ResetType type)
+{
+    qemu_devices_reset(type);
+    if (ch_m7322_boot_cpu) {
+        ch_m7322_boot_cpu->env.regs[13] = 0x1fc00000ULL + ch_sram_size;
+    }
 }
 
 /* SDK MIU0 bus base; size is a bring-up choice, not measured silicon. */
@@ -1122,6 +1698,14 @@ static void ch_m7322_start(MachineState *ms)
     ch_emmc_open();
     ch_boot_window_init(ms);
     ARMCPU *cpu = ch_cpu_ram_at(ms, 0x20000000ULL);
+    /* MIU1 at 0xA0000000 (MSTAR_MIU1_BUS_BASE): second DRAM channel used
+     * by SBoot for keybank/scratch buffers. Provisioned as separate RAM;
+     * exact size/channel split is unverified. */
+    MemoryRegion *miu1 = g_new0(MemoryRegion, 1);
+    memory_region_init_ram_nomigrate(miu1, OBJECT(ms), "ch-miu1",
+                                     256 * 1024 * 1024, &error_fatal);
+    memory_region_add_subregion(get_system_memory(), 0xA0000000ULL, miu1);
+    ch_m7322_boot_cpu = cpu;
     DeviceState *gic = qdev_new(TYPE_ARM_GIC);
     SysBusDevice *bus = SYS_BUS_DEVICE(gic);
 
@@ -1146,6 +1730,7 @@ static void ch_m7322_init(MachineClass *mc)
     ch_mstar_init(mc);
     mc->desc = "CHiQ M7322 MBoot bring-up (partial hardware)";
     mc->init = ch_m7322_start;
+    mc->reset = ch_m7322_machine_reset;
     mc->default_ram_size = 128ULL * 1024 * 1024;
     mc->default_ram_id = "ch-emulator-m7322.ram";
 }
