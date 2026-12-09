@@ -3,6 +3,27 @@
 static uint8_t *ch_sram_ptr;
 static uint64_t ch_sram_size = 64 * 1024;
 static uint8_t *ch_rsa_keybuf;
+static ARMCPU *ch_m7322_cpus[8];
+static unsigned ch_m7322_ncpus;
+static bool ch_m7322_secondaries_released;
+
+/* Secondary cores park on `b .` in MIU1 until BL31's magic doorbell
+ * (0x1F206780) releases them into sboot. */
+#define CH_M7322_PARK_ADDR 0xAFFFF000ULL
+#define CH_M7322_SBOOT_ENTRY 0x1fc00000ULL
+
+static void ch_m7322_release_secondaries(void)
+{
+    if (ch_m7322_secondaries_released) {
+        return;
+    }
+    ch_m7322_secondaries_released = true;
+    for (unsigned i = 1; i < ch_m7322_ncpus; i++) {
+        if (ch_m7322_cpus[i]) {
+            cpu_set_pc(CPU(ch_m7322_cpus[i]), CH_M7322_SBOOT_ENTRY);
+        }
+    }
+}
 
 static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                               unsigned size)
@@ -26,6 +47,12 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
      * Answer instantly; no resident STR agent is emulated yet. */
     if (offset == 0x1d54 && size == 4 && value == 0xbabe) {
         value = 0xdead;
+    }
+    /* BL31 "send magic" doorbell at 0x1F206780: eight magic words
+     * (0x8899, 0x6677, 0x4455, 0x2233, 0x11, 0xeeff, 0xccdd, 0xaabb).
+     * The final write wakes the parked secondary cores into sboot. */
+    if (offset == 0x20679c && value == 0xaabb) {
+        ch_m7322_release_secondaries();
     }
     if (offset >= 0x72b8 && offset < 0x72d8) {
         qemu_log_mask(LOG_UNIMP, "ch-str: write offset=0x%" HWADDR_PRIx
@@ -413,7 +440,22 @@ static void ch_m7322_start(MachineState *ms)
 {
     ch_emmc_open();
     ch_boot_window_init(ms);
-    ARMCPU *cpu = ch_cpu_ram_at(ms, 0x20000000ULL);
+    /* The M7322 boots as a cluster: CPU0 runs the secure monitor
+     * (armfw/BL31 command loop) while the remaining cores carry the
+     * normal-world boot and issue mailbox requests. Honour -smp. */
+    unsigned ncpu = ms->smp.cpus;
+    ARMCPU *cpus[8];
+    if (ncpu > ARRAY_SIZE(cpus)) {
+        ncpu = ARRAY_SIZE(cpus);
+    }
+    for (unsigned i = 0; i < ncpu; i++) {
+        cpus[i] = ch_cpu_ram_at(ms, 0x20000000ULL);
+        ch_m7322_cpus[i] = cpus[i];
+        if (i == 0) {
+            ch_m7322_boot_cpu = cpus[i];
+        }
+    }
+    ch_m7322_ncpus = ncpu;
     /* MIU1 at 0xA0000000 (MSTAR_MIU1_BUS_BASE): second DRAM channel used
      * by SBoot for keybank/scratch buffers. Provisioned as separate RAM;
      * exact size/channel split is unverified. */
@@ -421,19 +463,27 @@ static void ch_m7322_start(MachineState *ms)
     memory_region_init_ram_nomigrate(miu1, OBJECT(ms), "ch-miu1",
                                      256 * 1024 * 1024, &error_fatal);
     memory_region_add_subregion(get_system_memory(), 0xA0000000ULL, miu1);
-    ch_m7322_boot_cpu = cpu;
+    /* Park stub for secondary cores: `b .` (0xEAFFFFFE). They are
+     * pointed here by the loader and released by the BL31 magic write. */
+    uint32_t park_insn = 0xEAFFFFFE;
+    memcpy(memory_region_get_ram_ptr(miu1) +
+           (CH_M7322_PARK_ADDR - 0xA0000000ULL), &park_insn, 4);
     DeviceState *gic = qdev_new(TYPE_ARM_GIC);
     SysBusDevice *bus = SYS_BUS_DEVICE(gic);
 
     /* Stock DTB uses GICv2. 256 lines is a provisional capacity. */
     qdev_prop_set_uint32(gic, "revision", 2);
-    qdev_prop_set_uint32(gic, "num-cpu", 1);
+    qdev_prop_set_uint32(gic, "num-cpu", ncpu);
     qdev_prop_set_uint32(gic, "num-irq", 256);
     sysbus_realize_and_unref(bus, &error_fatal);
     sysbus_mmio_map(bus, 0, 0x16001000ULL);
     sysbus_mmio_map(bus, 1, 0x16002000ULL);
-    sysbus_connect_irq(bus, 0, qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_IRQ));
-    sysbus_connect_irq(bus, 1, qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_FIQ));
+    for (unsigned i = 0; i < ncpu; i++) {
+        sysbus_connect_irq(bus, 0, qdev_get_gpio_in(DEVICE(cpus[i]),
+                                                   ARM_CPU_IRQ));
+        sysbus_connect_irq(bus, 1, qdev_get_gpio_in(DEVICE(cpus[i]),
+                                                   ARM_CPU_FIQ));
+    }
     /* SDK TX/LSR spacing agrees with the original MBoot trace. */
     ch_miu0_size = ms->ram_size;
     ch_mstar_devices(ms, 3);
@@ -458,6 +508,9 @@ static void ch_m7322_init(MachineClass *mc)
     mc->reset = ch_m7322_machine_reset;
     mc->default_ram_size = 128ULL * 1024 * 1024;
     mc->default_ram_id = "ch-emulator-m7322.ram";
+    /* Cluster bring-up: CPU0 hosts armfw/BL31 while the other cores run
+     * the normal-world boot. Default stays single-core; opt in with -smp. */
+    mc->max_cpus = 8;
 }
 
 DEFINE_MACHINE("ch-emulator-m7322", ch_m7322_init)

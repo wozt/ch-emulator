@@ -7,6 +7,8 @@
 #define CH_UART_BASE 0x10000000ULL
 #define CH_MAX_RAM   (1024ULL * 1024 * 1024)
 
+static bool ch_ram_mapped;
+
 ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base)
 {
     Object *cpu;
@@ -21,7 +23,10 @@ ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base)
         exit(EXIT_FAILURE);
     }
 
-    memory_region_add_subregion(sysmem, base, ms->ram);
+    if (!ch_ram_mapped) {
+        memory_region_add_subregion(sysmem, base, ms->ram);
+        ch_ram_mapped = true;
+    }
     cpu = object_new(ms->cpu_type);
     object_property_set_link(cpu, "memory", OBJECT(sysmem), &error_fatal);
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);

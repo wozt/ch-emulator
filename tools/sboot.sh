@@ -34,6 +34,7 @@ EMMC_BOOT1=${EMMC_BOOT1:-$CHIQ/backup_02_12_2026/mmcblk0boot1.bin}
 SEED_TEE=${SEED_TEE:-}
 QEMU_MEM=${QEMU_MEM:-1024M}
 SRAM_SIZE=${SRAM_SIZE:-131072}
+SMP=${SMP:-1}
 UART_LOG=${UART_LOG:-}
 SERIAL=${SERIAL:-}
 TRACE_LOG=${TRACE_LOG:-$ROOT/logs/sboot-trace.log}
@@ -57,12 +58,22 @@ export CH_EMMC_IMAGE=$EMMC_IMAGE
 export CH_EMMC_BOOT0=$EMMC_BOOT0
 export CH_EMMC_BOOT1=$EMMC_BOOT1
 
-exec "$QEMU" \
-    -M ch-emulator-m7322 \
-    -accel tcg -m "$QEMU_MEM" \
+args="-M ch-emulator-m7322 -accel tcg -m $QEMU_MEM -smp $SMP \
     -display none -monitor none \
-    -serial "$SERIAL" -nic none -no-reboot \
-    -d unimp,guest_errors -D "$TRACE_LOG" \
-    -device "loader,file=$SBOOT_BIN,addr=0x1fc00000,force-raw=on" \
-    -device "loader,addr=0x1fc00000,cpu-num=0" \
-    "$@"
+    -serial $SERIAL -nic none -no-reboot \
+    -d unimp,guest_errors -D $TRACE_LOG \
+    -device loader,file=$SBOOT_BIN,addr=0x1fc00000,force-raw=on"
+i=0
+while [ "$i" -lt "$SMP" ]; do
+    if [ "$i" -eq 0 ]; then
+        cpu_addr=0x1fc00000
+    else
+        # Secondary cores park on `b .` in MIU1 until BL31's magic
+        # doorbell releases them into sboot (avoids init races).
+        cpu_addr=0xAFFFF000
+    fi
+    args="$args -device loader,addr=$cpu_addr,cpu-num=$i"
+    i=$((i + 1))
+done
+# shellcheck disable=SC2086
+exec "$QEMU" $args "$@"
