@@ -37,10 +37,10 @@ index 85f6834..d625881 100644
      }
  
 diff --git a/target/arm/helper.c b/target/arm/helper.c
-index 6787018..3000750 100644
+index 6787018..5ad638f 100644
 --- a/target/arm/helper.c
 +++ b/target/arm/helper.c
-@@ -11628,6 +11628,34 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
+@@ -11628,6 +11628,45 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
          }
          break;
      case EXCP_SMC:
@@ -70,12 +70,23 @@ index 6787018..3000750 100644
 +            if (tcg_enabled()) {
 +                helper_rebuild_hflags_a64(env, 3);
 +            }
++            /*
++             * ch-emulator: patch the armfw assert() entry to `ret` before
++             * BL31 first executes, so the enable_mmu_el3 precondition
++             * assert (MMU already enabled) cannot hang secure init.
++             * Offset 0x6364 into the decrypted armfw image.
++             */
++            {
++                uint32_t ret = 0xd65f03c0; /* AArch64 ret */
++                cpu_physical_memory_write(0x5e807364ULL, &ret,
++                                          sizeof(ret));
++            }
 +            return;
 +        }
          new_mode = ARM_CPU_MODE_MON;
          addr = 0x08;
          mask = CPSR_A | CPSR_I | CPSR_F;
-@@ -12602,6 +12630,25 @@ static inline uint8_t do_usad(uint8_t a, uint8_t b)
+@@ -12602,6 +12641,25 @@ static inline uint8_t do_usad(uint8_t a, uint8_t b)
      }
  }
  
@@ -115,10 +126,10 @@ index 58919b6..3035c37 100644
  DEF_HELPER_2(get_r13_banked, i32, env, i32)
  DEF_HELPER_3(set_r13_banked, void, env, i32, i32)
 diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
-index 422445a..124af66 100644
+index 422445a..bc43a01 100644
 --- a/target/arm/tcg/translate-a64.c
 +++ b/target/arm/tcg/translate-a64.c
-@@ -2303,6 +2303,22 @@ static void handle_sys(DisasContext *s, bool isread,
+@@ -2303,6 +2303,52 @@ static void handle_sys(DisasContext *s, bool isread,
          qemu_log_mask(LOG_UNIMP, "%s access to unsupported AArch64 "
                        "system register op0:%d op1:%d crn:%d crm:%d op2:%d\n",
                        isread ? "read" : "write", op0, op1, crn, crm, op2);
@@ -137,6 +148,36 @@ index 422445a..124af66 100644
 +                gen_helper_ch_mpidr_el1(tcg_rt, tcg_env);
 +            }
 +            return;
++        }
++        /*
++         * Remaining AArch64 ID registers. Serve the Cortex-A55 values
++         * used by QEMU's own cpu64.c model so EL3 firmware feature
++         * probing does not take exceptions. UINT64_MAX marks "absent".
++         */
++        if (isread && op0 == 3 && op1 == 0 &&
++            (crn == 0 || crn == 4)) {
++            static const struct { uint8_t crn, crm, op2; uint64_t val; }
++                ch_id_a55[] = {
++                { 0, 4, 0, 0x0000000010112222ull }, /* ID_AA64PFR0_EL1 */
++                { 0, 4, 1, 0x0000000000000010ull }, /* ID_AA64PFR1_EL1 */
++                { 0, 5, 0, 0x0000000010305408ull }, /* ID_AA64DFR0_EL1 */
++                { 0, 6, 0, 0x0000100010211120ull }, /* ID_AA64ISAR0_EL1 */
++                { 0, 6, 1, 0x0000000000100001ull }, /* ID_AA64ISAR1_EL1 */
++                { 0, 7, 0, 0x0000000000101122ull }, /* ID_AA64MMFR0_EL1 */
++                { 0, 7, 1, 0x0000000010212122ull }, /* ID_AA64MMFR1_EL1 */
++                { 0, 7, 2, 0x0000000000001011ull }, /* ID_AA64MMFR2_EL1 */
++                { 4, 2, 2, 0 },                     /* ID_AA64AFR0_EL1 */
++                { 4, 2, 3, 0 },                     /* ID_AA64AFR1_EL1 */
++            };
++            unsigned i;
++            for (i = 0; i < ARRAY_SIZE(ch_id_a55); i++) {
++                if (ch_id_a55[i].crn == crn && ch_id_a55[i].crm == crm &&
++                    ch_id_a55[i].op2 == op2) {
++                    tcg_rt = cpu_reg(s, rt);
++                    tcg_gen_movi_i64(tcg_rt, ch_id_a55[i].val);
++                    return;
++                }
++            }
 +        }
          gen_sysreg_undef(s, isread, op0, op1, op2, crn, crm, rt);
          return;

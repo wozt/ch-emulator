@@ -27,6 +27,7 @@ static uint32_t ch_rpmb_wcnt = 1;
 static uint8_t ch_rpmb_req_rsp;
 static uint16_t ch_rpmb_req_addr;
 static bool ch_rpmb_pending;
+static bool ch_write_pending;
 
 static bool ch_rpmb_active(void)
 {
@@ -193,6 +194,30 @@ static void ch_rpmb_data_phase(uint8_t *regs)
     if (wrote) {
         ch_rpmb_wcnt++;
     }
+}
+
+/* User-area write data phase: the card accepts the payload and drops it.
+ * The backing image is opened read-only, so firmware writes (panel/db
+ * saves, env updates) are discarded; this keeps them from failing while
+ * never mutating the backup image. */
+static void ch_fcie_write_discard(uint8_t *regs)
+{
+    uint64_t addr = ch_fcie_reg(regs, 0x22260c) |
+                    ((uint64_t)ch_fcie_reg(regs, 0x222610) << 16);
+    uint32_t len = ch_fcie_reg(regs, 0x222614) |
+                   ((uint32_t)ch_fcie_reg(regs, 0x222618) << 16);
+    unsigned blocks = ch_fcie_reg(regs, 0x222620) & 0x1fff;
+
+    if (ch_fcie_reg(regs, 0x222624) != 512 || !blocks ||
+        len != blocks * 512u || addr > ch_miu0_size ||
+        len > ch_miu0_size - addr) {
+        qemu_log_mask(LOG_UNIMP, "ch-fcie: bad write DMA addr=0x%" PRIx64
+                      " len=%u blocks=%u\n", addr, len, blocks);
+        regs[CH_FCIE_SD_STATUS] |= 0x20;
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-fcie: discard user write blocks=%u "
+                  "len=%u dma=0x%08" PRIx64 "\n", blocks, len, addr);
 }
 
 /* CMD18 in RPMB mode: synthesize response frames for the last request.
@@ -422,11 +447,18 @@ void ch_fcie_command(uint8_t *regs)
     regs[CH_FCIE_CTRL] &= ~0x40;
     qemu_log_mask(LOG_UNIMP, "ch-fcie: job CMD%u ctrl=0x%04x mode=0x%04x state=%u\n",
                   cmd, ctrl, ch_fcie_reg(regs, 0x22262c), ch_emmc_state);
-    /* RPMB write data phase: DAT_EN|DAT_DIR_W job following a CMD25
-     * command. No command index is involved; the FIFO still holds 25. */
-    if ((ctrl & 0x1e) == 0x18 && ch_rpmb_pending) {
+    /* Write data phase: DAT_EN|DAT_DIR_W job following a CMD24/25
+     * command (RPMB request frame or user-area payload). No command
+     * index is involved; the FIFO still holds the write command. */
+    if ((ctrl & 0x1e) == 0x18 && (ch_rpmb_pending || ch_write_pending)) {
+        bool rpmb = ch_rpmb_pending;
         ch_rpmb_pending = false;
-        ch_rpmb_data_phase(regs);
+        ch_write_pending = false;
+        if (rpmb) {
+            ch_rpmb_data_phase(regs);
+        } else {
+            ch_fcie_write_discard(regs);
+        }
         regs[CH_FCIE_EVENT] |= 1;
         regs[CH_FCIE_EVENT] |= 2;
         return;
@@ -448,6 +480,8 @@ void ch_fcie_command(uint8_t *regs)
         ch_emmc_rca = 0;
         ch_emmc_block_count = 0;
         ch_emmc_reliable_write = false;
+        ch_write_pending = false;
+        ch_rpmb_pending = false;
     } else if (cmd == 1 && (ctrl & 2) && ch_emmc_state <= CH_READY) {
         uint32_t ocr = arg & 0x40ff8080u;
         if (ocr & 0x00ff8080u) {
@@ -582,6 +616,12 @@ void ch_fcie_command(uint8_t *regs)
          * DAT_DIR_W job that follows. */
         ch_rpmb_pending = true;
         ch_fcie_r1(regs, cmd);
+    } else if ((cmd == 24 || cmd == 25) && (ctrl & 0x1e) == 0x06 &&
+               ch_emmc_state == CH_TRAN && !ch_rpmb_active()) {
+        /* User/boot-area write: R1 now, payload arrives in the
+         * DAT_EN|DAT_DIR_W job that follows and is discarded. */
+        ch_write_pending = true;
+        ch_fcie_r1(regs, cmd);
     } else if (cmd == 23 && (ctrl & 2) && ch_emmc_state == CH_TRAN &&
                (arg & 0xffffu) && !(arg & 0x7fff0000u)) {
         ch_emmc_block_count = arg & 0xffffu;
@@ -592,6 +632,7 @@ void ch_fcie_command(uint8_t *regs)
     } else if (cmd == 12 && (ctrl & 2) && ch_emmc_state == CH_TRAN) {
         ch_emmc_block_count = 0;
         ch_emmc_reliable_write = false;
+        ch_write_pending = false;
         ch_fcie_r1(regs, cmd);
         regs[CH_FCIE_EVENT] |= 0x10;
     } else if (cmd == 16 && (ctrl & 2) && ch_emmc_state == CH_TRAN && arg == 512) {
@@ -618,5 +659,7 @@ void ch_fcie_reset_state(void)
 {
     ch_emmc_state = CH_IDLE;
     ch_emmc_rca = 0;
+    ch_write_pending = false;
+    ch_rpmb_pending = false;
     ch_ext_reset();
 }

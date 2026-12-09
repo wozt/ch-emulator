@@ -32,6 +32,12 @@ def main():
                         "each command (default 30)")
     p.add_argument("--script", type=Path,
                    help="file with one U-Boot command per line")
+    p.add_argument("--gdb", action="store_true",
+                   help="run QEMU with -s (gdbstub on :1234)")
+    p.add_argument("--load", action="append", default=[],
+                   metavar="FILE=ADDR",
+                   help="restore FILE into guest RAM at ADDR via the gdb "
+                        "stub once the prompt appears (implies --gdb)")
     a = p.parse_args()
 
     cmds = list(a.cmd)
@@ -48,8 +54,11 @@ def main():
 
     env = os.environ.copy()
     env["SERIAL"] = f"unix:{SOCK},server,nowait"
+    qemu_args = []
+    if a.gdb or a.load:
+        qemu_args.append("-s")
     qemu = subprocess.Popen(
-        [str(ROOT / "tools" / "sboot.sh")],
+        [str(ROOT / "tools" / "sboot.sh"), *qemu_args],
         stdin=subprocess.DEVNULL, env=env)
 
     # wait for qemu to create the socket
@@ -85,6 +94,17 @@ def main():
     if prompt not in buf:
         print(f"\n[prompt not seen within {a.wait}s]", file=sys.stderr)
     else:
+        for spec in a.load:
+            path, _, addr = spec.partition("=")
+            print(f"\n>>> gdb restore {path} -> {addr}")
+            r = subprocess.run(
+                ["gdb", "-batch", "-ex", "target remote :1234",
+                 "-ex", f"restore {path} binary {addr}"],
+                capture_output=True, text=True, timeout=300)
+            sys.stdout.write(r.stdout)
+            sys.stderr.write(r.stderr)
+            if r.returncode != 0:
+                print(f"[gdb restore failed for {spec}]", file=sys.stderr)
         for c in cmds:
             s.sendall(c.encode() + b"\r")
             print(f"\n>>> {c}")
