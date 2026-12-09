@@ -558,14 +558,16 @@ static void ch_aes_observe(uint8_t *regs)
         ch_fcie_reg(regs, 0x247940) != 0x0101 ||
         ch_fcie_reg(regs, 0x247978) != 0 ||
         ch_fcie_reg(regs, 0x24797c) != 0 ||
-        !g_getenv("CH_AES_EXPERIMENTAL")) {
+        ch_fcie_reg(regs, 0x2479dc) != 0 ||
+        ch_fcie_reg(regs, 0x2479e4) != 0 ||
+        g_strcmp0(g_getenv("CH_AES_EXPERIMENTAL"), "1") != 0) {
         return;
     }
     uint8_t key[16];
     for (unsigned i = 0; i < 8; i++) {
-        uint16_t word = ch_fcie_reg(regs, 0x247980 + i * 4);
-        key[2 * i] = word;
-        key[2 * i + 1] = word >> 8;
+        uint16_t word = ch_fcie_reg(regs, 0x24799c - i * 4);
+        key[2 * i] = word >> 8;
+        key[2 * i + 1] = word;
     }
     Error *err = NULL;
     QCryptoCipher *cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_128,
