@@ -43,3 +43,12 @@ and `python3 tools/smoke32.py`. Expected new marker: `CH-EMU 0002 ARM32 OK`.
 The build migrates only the exact 0001 generated board; manual edits still fail.
 `tools/trace32.py` can run a local raw test image at an explicit synthetic RAM
 address. It does not parse or boot MBoot containers. See docs/hardware.md.
+
+## Current status
+
+Stock bootloader execution has reached the
+U-Boot console. Linux boot is not yet validated.
+
+See [memory measurements](docs/memory.md)
+for the confirmed stock Linux RAM layout.
+

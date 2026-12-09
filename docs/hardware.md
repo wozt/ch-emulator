@@ -193,3 +193,9 @@ REE auth can never succeed - on real hardware either. The single
 AUTH_KEYBANK_FAIL at boot is therefore expected and benign; the TEE
 keybank (which feeds OPTEE/armfw auth via _gTEEKeybank.u8RSATEEKey)
 does authenticate correctly.
+
+## Stock Linux memory measurements
+
+See [memory.md](memory.md) for confirmed RAM
+ranges, HighMem and CMA measurements.
+

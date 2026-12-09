@@ -15,3 +15,11 @@ Each milestone needs an observed success criterion. Do not substitute a generic
 Linux boot for the stock bootloader/kernel test. No physical device interaction
 is required by this repository. Keep emulation isolated from the network when
 running the vendor firmware. Do not commit firmware or device-unique secrets.
+
+## Memory validation
+
+Confirm physical MIU capacities before
+finalizing the board memory configuration.
+Validate stock kernel memory discovery
+against the measured Linux RAM ranges.
+

@@ -118,3 +118,10 @@ an unverified bring-up assumption; `--sram-size` overrides it in bytes.
 `--boot-window` optionally seeds RAM from a local read-only file.
 Without a snapshot RAM starts zeroed, not a reconstruction of SBoot state.
 RAM persists across guest reset; no FCIE-specific SRAM behavior is modeled.
+
+### 0032: stock memory measurements
+
+The stock Linux memory layout is documented
+in [docs/memory.md](docs/memory.md).
+Physical MIU capacities remain unresolved.
+

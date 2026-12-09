@@ -10,3 +10,15 @@ __pycache__/
 *.dump
 *.qcow2
 *.elf
+
+# Private material
+/private/
+/secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+*.log
+*.trace
+*.core
+
