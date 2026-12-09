@@ -10,92 +10,101 @@ SOURCE = ROOT / 'vendor/qemu'
 BUILD = ROOT / 'build/qemu'
 TAG = 'v9.2.4'
 URL = 'https://gitlab.com/qemu-project/qemu.git'
-LINE = "arm_ss.add(when: 'CONFIG_PL011', if_true: files('ch_emulator.c'))\n"
+BOARD_SOURCES = ('ch_emulator.c', 'ch_fcie.c', 'ch_crypto.c',
+                 'ch_xiu.c', 'ch_timer.c', 'ch_m7322.c')
+LINE = ("arm_ss.add(when: 'CONFIG_PL011', if_true: files(%s))\n"
+        % ', '.join(repr(s) for s in BOARD_SOURCES))
 ANCHOR = "hw_arch += {'arm': arm_ss}"
+LEGACY_LINE = ("arm_ss.add(when: 'CONFIG_PL011', if_true: files('ch_emulator.c'))\n")
+OVERLAY_DIR = ROOT / 'qemu-overlay/hw/arm'
 
 
 def run(*cmd, cwd=None):
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
-def install_overlay(source, overlay):
+def install_overlay(source, overlay_dir):
     meson = source / 'hw/arm/meson.build'
-    dest = source / 'hw/arm/ch_emulator.c'
     original = meson.read_text()
     if original.count(ANCHOR) != 1 or original.count(LINE) > 1:
         raise RuntimeError('Unexpected QEMU arm Meson layout; refusing modification')
-    board = overlay.read_bytes()
-    if (dest.exists() and dest.read_bytes() != board
-            and hashlib.sha256(dest.read_bytes()).hexdigest() not in {
-                "5cba196ebc8e665b961a03122dd10071b539e7738b3f4c7015ebe75116e27afa",
-                "ab94eb1daf972e721091d84fbde8d7a9164c4b0a6dde3519c0e7056192ae53fd",
-                "f27b21f471cd7ae183f68dd14a03f1e06522dc501023d2e0b50d4d94972a629e",
-                "77060b2094e1b02f44ea8b015ead06956c3e5d270e75ddc667d86496cc899d2e",
-                "fdadd91a190cde325fa73962c20c72dca39e1017b9fd1f516a6c282b96b95b1b",
-                "4dcedce58c944538ce14c4d7edc6ac31c6f9fcce442d76403b7b11c832f316f7",
-                "97278b25807923c2b672424492e58ce6d4bb716136714f64ad213bafc2458758",
-                "d5e9ff985d4468aca7995458c7ad3c2cd456877d89f7aed7ea4354ef9602d09d",
-                "5080f5d58d9d12ac1ca02450908722431c3f58bb403d6ddf04dba4e9aa44625a",
-                "88958158cacf635c7fd98326a13e28e132826027e8af69c3558f60e3aee2d9a3",
-                "e6e841d0efca0952358999cbb81eced68035d478f7e45bf259397768be0e4f45",
-                "3079c70a48f1342f6749222f5abe9ab1bdca83c4386ec0d2404e3d37860bf353",
-                "4c5d0a32fa44377126cd27febd809e5bb62b9b06e30f70a2655055b4772f4260",
-                "a043fe033f55272e2c5ee264765a570009243b25e9efa64cb5e391c8bc032cff",
-                "0bd9e5b2b8439c6848ac707ddb0b47377a0ccf3508c4d3863f1ac1092edcff58",
-                "5fe4897fe7d895f07d195fe7de30231c08f1db91c240157df2164f334c22e0be",
-                "46bfef6536bb55a801a9b2915f982fbad6d73658cce9d7aeefe9dbb355c6b2ba",
-                "3399796193d81c3372fedf8038475c1ab17dbd3bd32d20daee89707a4e98ad51",
-                "83c74e7bc889f4a76722641c9f33bd3383ef940308ba31277f8f1e3e518ebd57",
-                "13030493cf76082ec4b75cb255d386132090eed9be950358c798dad141614110",
-                "d532ce3d84dd08b22013fc5b7be9e4819c6c02964b458ad654f47fa858831768",
-                "cae238041bd24b03e5b6d075e101ed46bb2748667d370988e35a3929b6b1323a",
-                "9bb74762cd7746210c7fa1aa4daafdb51c0cda775d3102276920fe4e488c1cff",
-                "6ed49fe518f41e16511df201f6e440022189723adb942a01a05d9729c03b2577",
-                "55868300f59b68882f23e3203182f957b66cb4ebd05c53305d27d74ac6efbd67",
-                "304e0cb3e9aaa5e195573dbef8be31c7886c22c95058b4f6eed077830acdb2ab",
-                "f3b11d4938e703a5ea687f380f23339897ece7c6d29dad2115a3f3649a9193cd",
-                "d3a1a2c1d32fde9f1f561f64feaee0812c3beb7bb7e1ffa5660d9b20cbeff32c",
-                "d7279b7e251e29cd83ccf3c1016a737235ad3eb07aa00c7e3753ac7c19fa73e4",
-                "cef3a806110cb6bcbd9d1c6b4a32400a0bfa94d5a1e418d4062ba9d45d5cc2d8",
-                "0050650e0b3a16c8a27e2cfd1efeab6fa747647071ad9fecb72c9ac5b3868ef3",
-                "155c097924dddc9141988632f3768916eb98d3d10941a6236b9d1e93c1a48492",
-                "e22793052ec5ce5d189d70876b02d38f41a09b0732adad5ebecfc566ed43252c",
-                "aa97dca2643bb98a78597c9636a8659bf2c7108063e18be59caee9c339f2c29b",
-                "43aa62978d3ed465fee68dfafdb63a327839d111ac31325ba78d35fbb2464ce8",
-                "7d56be9149f5beb2ce0c9a966f2a81771cead327e5ff99ac048c233fabb5280e",
-                "6741a773149cf58595e42ce5bd75314c2735ea74ba4811aa1d63fa76bbe65dfe",
-                "cf4446ea386758facefda437cf831cbcffab2c72cfc5af6c2014d5e13c5e12bc",
-                "42fe374732acb1992f0fb71f1b5cfde0ae76f594a0ed7403f2ec524379b14307",
-                "314d994a54b8ca8a90969a8f0133d7b408a81746ab74f8d85448070b7679bbea",
-                "e0cfd3003ca02ed7ee6f939663fed499a2b78d0bd231e9eacefabe58cb220f27",
-                "f7bd186999e366dc33bacc001e6903f2956ccc902d31fde6b29d8454049fc101",
-                "3094f3fc1155981a4bdd24f97433398bb6adfce4978c3fb09a74815e3681e6b6",
-                "d332a3326ce0155a826eb7a062206da600cfaa78e715faa72bb72b8cfb3647df",
-                "18d271f85059627a431fab4c955778de00da5332a28dab8abf5ac10f1962e014",
-                "8a13b61479eae9df41afc677718eef011dd757905e11a0745b990f4c6516a37d",
-                "480850f51fb5dec1abd2ac76dfda0e880b7eab87b322436e4063fc1f4721ff4d",
-                "61ea68ae67af4bae0be345c1e9b18dd3018511b8b97fc25b48b0b639fbe5647b",
-                "a2400bf2e070c6f014582aaf13950d383a1f7252903d01414224e9da15afe750",
-                "003a31d54226c3069652f21e2df6e0e49898a9ff103309a91084419903d90dc6",
-                "34a2620a8bc10002e9038e172842852b405c4a01a665b5d5c5f1d40604855e66",
-                "003a31d54226c3069652f21e2df6e0e49898a9ff103309a91084419903d90dc6",
-                "4c072680cc98ce49a46672cdc300b6cb57d758f5a21a5a53e701954fabaf8c24",
-                "2864141687f9a7085ac321a231c54fafd26cd04dfb1da3a473867aa42372eaad",
-                "0562623b1eb87fb8510bb673a9c1bf86d1cd7e259b4a8ce61c3eb9053bbc525d",
-                "dfc91f54233e7c756c14afe57aa0f4dc43b1f2738ccb722ff6745547583d2c81",
-                "b224e7db1a6527c1f290de28c6eb150eae1557c9b4fd62d0bd6d6cb1eee83627",
-                "e0b660f4993cfe63e3499766f0e4ba82eb041030cae68b4409e78eb74d7d7711",
-                "c39f4d3ca37805dd08693921068e9ca1c7853dab5eed072570d246992b0d481e",
-                "1c07ec273f76ad0d5af341047fb61d51c38bd5927f064c01d509d0abdcf04d6e",
-                "57883139b52dc31b478f776eb916437fa72d441d4fa6a88e18937e6df7837e8b",
-            }):
-        # This checkout is generated, but avoid silently replacing manual edits.
-        raise RuntimeError(f'Conflicting board source: {dest}; inspect/remove before reinstall')
-    if 'ch_emulator.c' in original.replace(LINE, ''):
+    allowed = {
+        "5cba196ebc8e665b961a03122dd10071b539e7738b3f4c7015ebe75116e27afa",
+        "ab94eb1daf972e721091d84fbde8d7a9164c4b0a6dde3519c0e7056192ae53fd",
+        "f27b21f471cd7ae183f68dd14a03f1e06522dc501023d2e0b50d4d94972a629e",
+        "77060b2094e1b02f44ea8b015ead06956c3e5d270e75ddc667d86496cc899d2e",
+        "fdadd91a190cde325fa73962c20c72dca39e1017b9fd1f516a6c282b96b95b1b",
+        "4dcedce58c944538ce14c4d7edc6ac31c6f9fcce442d76403b7b11c832f316f7",
+        "97278b25807923c2b672424492e58ce6d4bb716136714f64ad213bafc2458758",
+        "d5e9ff985d4468aca7995458c7ad3c2cd456877d89f7aed7ea4354ef9602d09d",
+        "5080f5d58d9d12ac1ca02450908722431c3f58bb403d6ddf04dba4e9aa44625a",
+        "88958158cacf635c7fd98326a13e28e132826027e8af69c3558f60e3aee2d9a3",
+        "e6e841d0efca0952358999cbb81eced68035d478f7e45bf259397768be0e4f45",
+        "3079c70a48f1342f6749222f5abe9ab1bdca83c4386ec0d2404e3d37860bf353",
+        "4c5d0a32fa44377126cd27febd809e5bb62b9b06e30f70a2655055b4772f4260",
+        "a043fe033f55272e2c5ee264765a570009243b25e9efa64cb5e391c8bc032cff",
+        "0bd9e5b2b8439c6848ac707ddb0b47377a0ccf3508c4d3863f1ac1092edcff58",
+        "5fe4897fe7d895f07d195fe7de30231c08f1db91c240157df2164f334c22e0be",
+        "46bfef6536bb55a801a9b2915f982fbad6d73658cce9d7aeefe9dbb355c6b2ba",
+        "3399796193d81c3372fedf8038475c1ab17dbd3bd32d20daee89707a4e98ad51",
+        "83c74e7bc889f4a76722641c9f33bd3383ef940308ba31277f8f1e3e518ebd57",
+        "13030493cf76082ec4b75cb255d386132090eed9be950358c798dad141614110",
+        "d532ce3d84dd08b22013fc5b7be9e4819c6c02964b458ad654f47fa858831768",
+        "cae238041bd24b03e5b6d075e101ed46bb2748667d370988e35a3929b6b1323a",
+        "9bb74762cd7746210c7fa1aa4daafdb51c0cda775d3102276920fe4e488c1cff",
+        "6ed49fe518f41e16511df201f6e440022189723adb942a01a05d9729c03b2577",
+        "55868300f59b68882f23e3203182f957b66cb4ebd05c53305d27d74ac6efbd67",
+        "304e0cb3e9aaa5e195573dbef8be31c7886c22c95058b4f6eed077830acdb2ab",
+        "f3b11d4938e703a5ea687f380f23339897ece7c6d29dad2115a3f3649a9193cd",
+        "d3a1a2c1d32fde9f1f561f64feaee0812c3beb7bb7e1ffa5660d9b20cbeff32c",
+        "d7279b7e251e29cd83ccf3c1016a737235ad3eb07aa00c7e3753ac7c19fa73e4",
+        "cef3a806110cb6bcbd9d1c6b4a32400a0bfa94d5a1e418d4062ba9d45d5cc2d8",
+        "0050650e0b3a16c8a27e2cfd1efeab6fa747647071ad9fecb72c9ac5b3868ef3",
+        "155c097924dddc9141988632f3768916eb98d3d10941a6236b9d1e93c1a48492",
+        "e22793052ec5ce5d189d70876b02d38f41a09b0732adad5ebecfc566ed43252c",
+        "aa97dca2643bb98a78597c9636a8659bf2c7108063e18be59caee9c339f2c29b",
+        "43aa62978d3ed465fee68dfafdb63a327839d111ac31325ba78d35fbb2464ce8",
+        "7d56be9149f5beb2ce0c9a966f2a81771cead327e5ff99ac048c233fabb5280e",
+        "6741a773149cf58595e42ce5bd75314c2735ea74ba4811aa1d63fa76bbe65dfe",
+        "cf4446ea386758facefda437cf831cbcffab2c72cfc5af6c2014d5e13c5e12bc",
+        "42fe374732acb1992f0fb71f1b5cfde0ae76f594a0ed7403f2ec524379b14307",
+        "314d994a54b8ca8a90969a8f0133d7b408a81746ab74f8d85448070b7679bbea",
+        "e0cfd3003ca02ed7ee6f939663fed499a2b78d0bd231e9eacefabe58cb220f27",
+        "f7bd186999e366dc33bacc001e6903f2956ccc902d31fde6b29d8454049fc101",
+        "3094f3fc1155981a4bdd24f97433398bb6adfce4978c3fb09a74815e3681e6b6",
+        "d332a3326ce0155a826eb7a062206da600cfaa78e715faa72bb72b8cfb3647df",
+        "18d271f85059627a431fab4c955778de00da5332a28dab8abf5ac10f1962e014",
+        "8a13b61479eae9df41afc677718eef011dd757905e11a0745b990f4c6516a37d",
+        "480850f51fb5dec1abd2ac76dfda0e880b7eab87b322436e4063fc1f4721ff4d",
+        "61ea68ae67af4bae0be345c1e9b18dd3018511b8b97fc25b48b0b639fbe5647b",
+        "a2400bf2e070c6f014582aaf13950d383a1f7252903d01414224e9da15afe750",
+        "003a31d54226c3069652f21e2df6e0e49898a9ff103309a91084419903d90dc6",
+        "34a2620a8bc10002e9038e172842852b405c4a01a665b5d5c5f1d40604855e66",
+        "4c072680cc98ce49a46672cdc300b6cb57d758f5a21a5a53e701954fabaf8c24",
+        "2864141687f9a7085ac321a231c54fafd26cd04dfb1da3a473867aa42372eaad",
+        "0562623b1eb87fb8510bb673a9c1bf86d1cd7e259b4a8ce61c3eb9053bbc525d",
+        "dfc91f54233e7c756c14afe57aa0f4dc43b1f2738ccb722ff6745547583d2c81",
+        "b224e7db1a6527c1f290de28c6eb150eae1557c9b4fd62d0bd6d6cb1eee83627",
+        "e0b660f4993cfe63e3499766f0e4ba82eb041030cae68b4409e78eb74d7d7711",
+        "c39f4d3ca37805dd08693921068e9ca1c7853dab5eed072570d246992b0d481e",
+        "1c07ec273f76ad0d5af341047fb61d51c38bd5927f064c01d509d0abdcf04d6e",
+        "57883139b52dc31b478f776eb916437fa72d441d4fa6a88e18937e6df7837e8b",
+    }
+    names = set(BOARD_SOURCES) | {'ch_emulator.h'}
+    for path in sorted(overlay_dir.iterdir()):
+        if path.name not in names:
+            raise RuntimeError(f'Unexpected overlay file: {path.name}')
+        dest = source / 'hw/arm' / path.name
+        board = path.read_bytes()
+        if (dest.exists() and dest.read_bytes() != board
+                and hashlib.sha256(dest.read_bytes()).hexdigest() not in allowed):
+            # This checkout is generated, but avoid silently replacing manual edits.
+            raise RuntimeError(f'Conflicting board source: {dest}; inspect/remove before reinstall')
+        dest.write_bytes(board)
+    if 'ch_emulator.c' in original.replace(LINE, '').replace(LEGACY_LINE, ''):
         raise RuntimeError('Conflicting board Meson entry')
     if LINE not in original:
-        meson.write_text(original.replace(ANCHOR, LINE + ANCHOR))
-    dest.write_bytes(board)
+        meson.write_text(original.replace(LEGACY_LINE, '').replace(ANCHOR, LINE + ANCHOR))
 
 
 def main():
@@ -109,7 +118,7 @@ def main():
     tag = subprocess.check_output(['git', 'rev-parse', TAG + '^{commit}'], cwd=SOURCE)
     if head != tag:
         raise RuntimeError(f'Expected exact checkout {TAG}; refusing overlay')
-    install_overlay(SOURCE, ROOT / 'qemu-overlay/hw/arm/ch_emulator.c')
+    install_overlay(SOURCE, OVERLAY_DIR)
     if args.prepare_only:
         return
     BUILD.mkdir(parents=True, exist_ok=True)
