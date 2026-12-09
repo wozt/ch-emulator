@@ -35,3 +35,11 @@ Research source: https://github.com/wozt/ch-tv-research
 
 The local board file is GPL-2.0-or-later for QEMU integration. No vendor code
 is included. Upstream QEMU retains its own licenses.
+
+## 0002 — AArch32 synthetic bring-up
+
+Rebuild with `python3 tools/build.py`, then run both `python3 tools/smoke.py`
+and `python3 tools/smoke32.py`. Expected new marker: `CH-EMU 0002 ARM32 OK`.
+The build migrates only the exact 0001 generated board; manual edits still fail.
+`tools/trace32.py` can run a local raw test image at an explicit synthetic RAM
+address. It does not parse or boot MBoot containers. See docs/hardware.md.

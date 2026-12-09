@@ -16,3 +16,20 @@ Sources: [research README](https://github.com/wozt/ch-tv-research/blob/main/READ
 [MODS](https://github.com/wozt/ch-tv-research/blob/main/analysis/MODS.md).
 No synthetic address is a claim about the real hardware. Linux-visible RAM is
 not necessarily installed physical RAM. Do not copy this map into a real TV.
+
+## 0002: AArch32 bring-up
+
+`ch-emulator32` uses the same synthetic RAM and PL011 as 0001, with a temporary Cortex-A15
+CPU for AArch32 TCG testing. Cortex-A53 reset-state modeling remains pending.
+
+| Target item | Evidence / status |
+| --- | --- |
+| Cortex-A53 / ARMv7 userspace | Research findings; exact boot exception level unknown |
+| RIU base, bank stride, access width | Not established for this target |
+| UART physical base, register stride, clock | Not established; 115200 8N1 observed |
+| DDR physical base, MIU translation | Not established; Linux-visible size is not a physical map |
+| MBoot load address, entry, image container | Not established |
+
+Do not treat the synthetic PL011 as the MStar UART. `tools/trace32.py` logs
+QEMU guest errors and unimplemented operations, not a complete MMIO trace.
+No physical TV, disk device or network is attached.

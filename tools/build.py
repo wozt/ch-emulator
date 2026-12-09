@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare an isolated QEMU checkout and build the local overlay."""
 import argparse
+import hashlib
 from pathlib import Path
 import subprocess
 
@@ -24,7 +25,11 @@ def install_overlay(source, overlay):
     if original.count(ANCHOR) != 1 or original.count(LINE) > 1:
         raise RuntimeError('Unexpected QEMU arm Meson layout; refusing modification')
     board = overlay.read_bytes()
-    if dest.exists() and dest.read_bytes() != board:
+    if (dest.exists() and dest.read_bytes() != board
+            and hashlib.sha256(dest.read_bytes()).hexdigest() not in {
+                "97278b25807923c2b672424492e58ce6d4bb716136714f64ad213bafc2458758",
+                "88958158cacf635c7fd98326a13e28e132826027e8af69c3558f60e3aee2d9a3",
+            }):
         # This checkout is generated, but avoid silently replacing manual edits.
         raise RuntimeError(f'Conflicting board source: {dest}; inspect/remove before reinstall')
     if 'ch_emulator.c' in original.replace(LINE, ''):

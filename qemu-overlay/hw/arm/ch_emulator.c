@@ -53,3 +53,13 @@ static void ch_emulator_machine_init(MachineClass *mc)
 }
 
 DEFINE_MACHINE("ch-emulator", ch_emulator_machine_init)
+
+static void ch_emulator32_machine_init(MachineClass *mc)
+{
+    ch_emulator_machine_init(mc);
+    mc->desc = "CHiQ experimental AArch32 skeleton (synthetic map)";
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a15");
+    mc->default_ram_id = "ch-emulator32.ram";
+}
+
+DEFINE_MACHINE("ch-emulator32", ch_emulator32_machine_init)
