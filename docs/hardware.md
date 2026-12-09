@@ -177,7 +177,19 @@ produces the exact expected RSA output (offline Python cross-check).
 AES: EFUSEKEY0 known-answer injection for the 16-byte 0xAA seed wrap
 (CH_EFUSE_SEED_TEE file, extracted once from real hardware); software
 AES-128-CBC for SWKEY ops (key/IV register layout verified: decrypt of
-the eMMC keybank yields the "SECURITY" magic). The REE keybank auth
-still fails with AUTH_KEYBANK_FAIL because this SBoot build embeds no
-RSAree public key (EmbeddedReeRsaPub is empty in boot0) - expected to
-match real hardware.
+the eMMC keybank yields the "SECURITY" magic).
+
+Keybank layout (ns_uboot_loader.c): two 0x400-byte banks in the eMMC
+keybank region - TEE at +0x2000 (LBA 8925 on the stock image), REE at
++0x3000. TEE_KEY_BANK holds SecureInfo (8B "SECURITY" identify +
+IMAGE_INFO + 256B signature), MSID, version, u8RSATEEKey[260] (RSA
+public key = RSAcus) and u8AESTEEKey[16]. Auth input is the 284 bytes
+after the 272-byte _SUB_SECURE_INFO header.
+
+The REE keybank is absent on this TV: the flash region after the TEE
+bank is all zeros AND EmbeddedReeRsaPub is empty in the shipped
+boot0.bin (RSAree_pub.bin bytes appear nowhere in the image), so the
+REE auth can never succeed - on real hardware either. The single
+AUTH_KEYBANK_FAIL at boot is therefore expected and benign; the TEE
+keybank (which feeds OPTEE/armfw auth via _gTEEKeybank.u8RSATEEKey)
+does authenticate correctly.
