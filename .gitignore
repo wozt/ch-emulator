@@ -1,0 +1,12 @@
+/build/
+/vendor/
+/firmware/*
+!/firmware/README.md
+/logs/
+__pycache__/
+*.pyc
+*.img
+*.bin
+*.dump
+*.qcow2
+*.elf
