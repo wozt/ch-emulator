@@ -139,3 +139,19 @@ is implemented by this change. Unknown or invalid-state commands fail.
 
 ### 0017: experimental EXT_CSD DMA
 CMD6 supports write-byte HS_TIMING and BUS_WIDTH values 0/1 only. CMD8 supports combined command/read DMA, one 512-byte block, MIU0-relative byte address, no ADMA or CIFD. The MIU selection and address interpretation remain hypotheses to validate against MBoot. EXT_CSD is synthetic (4 GiB advertised, no backing storage); reset of the machine resets it, controller reset does not. No original dump is accessed. Unsupported setups return an error rather than DMA_END.
+
+### 0018: experimental SHARNG
+
+SHARNG shares the AESDMA register block (SDK halAESDMA.h, M7322). Modeled
+at RIU 0x247820 ctrl (start/busy/clr/rst/sel_sha256/bypass), 0x247828
+v2 MIU address, 0x247830 length, 0x24783C status (ready/busy), 0x247840
+digest output. Two trigger paths: v2 SHA_Start (ctrl bit0 rising edge)
+hashes a MIU bus buffer directly; v1 AESDMA_Start with AESDMA ctrl2
+SHA_FROM_IN (0x24797C bit8) hashes either the programmed file-in buffer
+(file-in regs written) or streams 16-byte XIU W-FIFO entries. SHA-256 and
+SHA-1 via qcrypto_hash_bytes; completion is synchronous (READY set, BUSY
+clear, AESDMA status DMA_DONE). Digest byte order and the stream tail
+handling (floor(len/16) entries) are hypotheses. RSA engine, WB FIFO and
+POR_STATUS key offsets are not modeled; auth comparison will fail until
+then. Real MBoot boot reaches the `<< MStar >>#` console with
+CH_AES_EXPERIMENTAL=1 and the stock eMMC image.

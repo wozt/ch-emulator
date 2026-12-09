@@ -57,6 +57,10 @@ def install_overlay(source, overlay):
                 "d3a1a2c1d32fde9f1f561f64feaee0812c3beb7bb7e1ffa5660d9b20cbeff32c",
                 "d7279b7e251e29cd83ccf3c1016a737235ad3eb07aa00c7e3753ac7c19fa73e4",
                 "cef3a806110cb6bcbd9d1c6b4a32400a0bfa94d5a1e418d4062ba9d45d5cc2d8",
+                "0050650e0b3a16c8a27e2cfd1efeab6fa747647071ad9fecb72c9ac5b3868ef3",
+                "155c097924dddc9141988632f3768916eb98d3d10941a6236b9d1e93c1a48492",
+                "e22793052ec5ce5d189d70876b02d38f41a09b0732adad5ebecfc566ed43252c",
+                "aa97dca2643bb98a78597c9636a8659bf2c7108063e18be59caee9c339f2c29b",
             }):
         # This checkout is generated, but avoid silently replacing manual edits.
         raise RuntimeError(f'Conflicting board source: {dest}; inspect/remove before reinstall')

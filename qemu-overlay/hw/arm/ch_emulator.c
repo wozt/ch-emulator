@@ -6,6 +6,7 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "crypto/cipher.h"
+#include "crypto/hash.h"
 #include "hw/boards.h"
 #include "hw/sysbus.h"
 #include "hw/intc/arm_gic.h"
@@ -359,6 +360,7 @@ static void ch_fcie_r1(uint8_t *regs, uint8_t cmd)
 }
 #define CH_FCIE_RST 0x2226fc
 #define CH_FCIE_STATUS 0x1e
+#define CH_AESDMA_CTRL2 0x24797c /* SHA_FROM_IN 0x0100, OUT 0x0200, XIU_CA9 0x1000 */
 
 static void ch_fcie_reset_value(uint8_t *regs)
 {
@@ -524,6 +526,8 @@ static void ch_fcie_command(uint8_t *regs)
                   ch_ext_csd[183], ch_ext_csd[185]);
 }
 
+static void ch_sha_dma_start(uint8_t *regs);
+
 /* Observed register layout, not yet a functional crypto engine. */
 static uint32_t ch_aes_pair(const uint8_t *regs, hwaddr offset)
 {
@@ -554,6 +558,10 @@ static void ch_aes_observe(uint8_t *regs)
     /* Experimental software-key ECB only; 0x8300 and DONE are
      * compatibility hypotheses from related SigmaStar hardware. */
     regs[0x2479fc] &= ~1;
+    if (regs[CH_AESDMA_CTRL2] & 0x0100) {
+        ch_sha_dma_start(regs);
+        return;
+    }
     uint16_t mode = ch_fcie_reg(regs, 0x247944);
     if (!valid || len > 16 * 1024 * 1024 ||
         (mode != 0x0300 && mode != 0x8300) ||
@@ -594,6 +602,164 @@ static void ch_aes_observe(uint8_t *regs)
                   ok ? "computed" : "failed", ok ? 1 : 0);
 }
 
+/* SHARNG shares the AESDMA register block (SDK halAESDMA.h). Byte offsets
+ * below are RIU byte offsets; SDK register indices map as byte = idx*4.
+ *   ctrl    0x247820  bit0 start(v2), bit1 busy, bit6 clr, bit7 rst,
+ *                     bit9 sel_sha256, bit11 bypass_table
+ *   addr    0x247828/0x24782C  v2 MIU address (bus - 0x20000000)
+ *   length  0x247830/0x247834  message length u32
+ *   status  0x24783C  bit0 ready, bit1 busy (hardware-owned)
+ *   digest  0x247840  16 x u16 output
+ * AESDMA ctrl2 0x24797C: SHA_FROM_IN 0x0100, SHA_FROM_OUT 0x0200,
+ * XIU_SEL_CA9 0x1000. Digest byte order is a hypothesis pending MBoot. */
+#define CH_SHA_CTRL      0x247820
+#define CH_SHA_ADDR_LO   0x247828
+#define CH_SHA_ADDR_HI   0x24782c
+#define CH_SHA_LEN_LO    0x247830
+#define CH_SHA_LEN_HI    0x247834
+#define CH_SHA_STAT      0x24783c
+#define CH_SHA_OUT       0x247840
+#define CH_SHA_MAX_LEN   (256ULL * 1024 * 1024)
+
+static bool ch_sha_ready, ch_sha_busy, ch_sha_stream, ch_aes_filein;
+static uint32_t ch_sha_stream_len, ch_sha_stream_pos;
+static uint8_t *ch_sha_stream_buf;
+static uint8_t *ch_riu_regs;
+
+static void ch_sha_status(uint8_t *regs)
+{
+    regs[CH_SHA_STAT] = (uint8_t)(ch_sha_ready | (ch_sha_busy << 1));
+    regs[CH_SHA_STAT + 1] = 0;
+}
+
+static void ch_sha_reset_state(uint8_t *regs)
+{
+    ch_sha_ready = ch_sha_busy = ch_sha_stream = ch_aes_filein = false;
+    ch_sha_stream_len = ch_sha_stream_pos = 0;
+    g_free(ch_sha_stream_buf);
+    ch_sha_stream_buf = NULL;
+    if (regs) {
+        ch_sha_status(regs);
+    }
+}
+
+static void ch_sha_store(uint8_t *regs, const uint8_t *digest, unsigned len)
+{
+    memset(regs + CH_SHA_OUT, 0, 0x24);
+    memcpy(regs + CH_SHA_OUT, digest, len);
+    ch_sha_ready = true;
+    ch_sha_busy = false;
+    ch_sha_status(regs);
+    regs[0x2479fc] |= 1; /* AESDMA status DMA_DONE for the v1 auth path */
+}
+
+static void ch_sha_compute(uint8_t *regs, uint64_t bus, uint32_t len,
+                           bool sha256)
+{
+    g_autofree uint8_t *buf = g_malloc0(len);
+    g_autofree uint8_t *result = NULL;
+    size_t resultlen = 0;
+    Error *err = NULL;
+    size_t dlen = sha256 ? 32 : 20;
+
+    if (bus < 0x20000000ULL || bus + len > 0x20000000ULL + ch_miu0_size ||
+        address_space_read(&address_space_memory, bus,
+                           MEMTXATTRS_UNSPECIFIED, buf, len) != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "ch-sha: input read failed bus=0x%" PRIx64 " len=%u\n",
+                      bus, len);
+    }
+    if (qcrypto_hash_bytes(sha256 ? QCRYPTO_HASH_ALGO_SHA256
+                                  : QCRYPTO_HASH_ALGO_SHA1,
+                           (const char *)buf, len, &result, &resultlen,
+                           &err) < 0 || resultlen != dlen) {
+        error_report("ch-sha: %s", error_get_pretty(err));
+        error_free(err);
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-sha: %s bus=0x%" PRIx64 " len=%u\n",
+                  sha256 ? "SHA-256" : "SHA-1", bus, len);
+    ch_sha_store(regs, result, dlen);
+}
+
+static uint32_t ch_sha_len_get(uint8_t *regs)
+{
+    return ch_fcie_reg(regs, CH_SHA_LEN_LO) |
+           ((uint32_t)ch_fcie_reg(regs, CH_SHA_LEN_HI) << 16);
+}
+
+/* v2 path: SHA_Start toggles ctrl bit0; input is a MIU bus address. */
+static void ch_sha_direct(uint8_t *regs)
+{
+    uint64_t bus = (uint64_t)ch_fcie_reg(regs, CH_SHA_ADDR_LO) |
+                   ((uint64_t)ch_fcie_reg(regs, CH_SHA_ADDR_HI) << 16);
+    uint32_t len = ch_sha_len_get(regs);
+    bus += 0x20000000ULL;
+    if (!len || len > CH_SHA_MAX_LEN) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ch-sha: rejected len=%u\n", len);
+        return;
+    }
+    ch_sha_compute(regs, bus, len, ch_fcie_reg(regs, CH_SHA_CTRL) & 0x0200);
+}
+
+/* v1 path: AESDMA_Start with SHA_FROM_IN. sel==0 hashes the programmed
+ * file-in MIU buffer; sel==1 streams plaintext through the XIU FIFO. */
+static void ch_sha_dma_start(uint8_t *regs)
+{
+    uint32_t len = ch_sha_len_get(regs);
+    uint64_t bus = (uint64_t)ch_fcie_reg(regs, 0x247948) |
+                   ((uint64_t)ch_fcie_reg(regs, 0x24794c) << 16);
+    bus += 0x20000000ULL;
+    if (!len || len > CH_SHA_MAX_LEN) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ch-sha: DMA rejected len=%u\n", len);
+        return;
+    }
+    if (ch_aes_filein) {
+        ch_sha_compute(regs, bus, len, true);
+        return;
+    }
+    /* Stream mode: firmware pushes 16-byte XIU entries; it only sends
+     * floor(len/16) entries, so hash that many bytes (hypothesis). */
+    ch_sha_stream_len = len & ~15u;
+    ch_sha_stream_pos = 0;
+    ch_sha_stream_buf = g_malloc0(ch_sha_stream_len ? ch_sha_stream_len : 16);
+    ch_sha_busy = true;
+    ch_sha_ready = false;
+    ch_sha_stream = true;
+    ch_sha_status(regs);
+    qemu_log_mask(LOG_UNIMP, "ch-sha: stream len=%u\n", len);
+}
+
+static void ch_sha_stream_feed(uint8_t *xiu, hwaddr offset, unsigned size)
+{
+    if (!ch_sha_stream || !ch_riu_regs || offset >= 0x10) {
+        return;
+    }
+    unsigned n = MIN(size, 0x10 - offset);
+    if (ch_sha_stream_pos + n <= ch_sha_stream_len) {
+        memcpy(ch_sha_stream_buf + ch_sha_stream_pos, xiu + offset, n);
+    }
+    ch_sha_stream_pos += n;
+    if (ch_sha_stream_pos >= ch_sha_stream_len) {
+        g_autofree uint8_t *result = NULL;
+        size_t resultlen = 0;
+        Error *err = NULL;
+        ch_sha_stream = false;
+        if (qcrypto_hash_bytes(QCRYPTO_HASH_ALGO_SHA256,
+                               (const char *)ch_sha_stream_buf,
+                               ch_sha_stream_len, &result, &resultlen,
+                               &err) == 0 && resultlen == 32) {
+            qemu_log_mask(LOG_UNIMP, "ch-sha: stream SHA-256 len=%u\n",
+                          ch_sha_stream_len);
+            ch_sha_store(ch_riu_regs, result, resultlen);
+        } else {
+            error_free(err);
+        }
+        g_free(ch_sha_stream_buf);
+        ch_sha_stream_buf = NULL;
+    }
+}
+
 static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                               unsigned size)
 {
@@ -607,7 +773,27 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
 
     uint16_t old_aes_ctrl = ch_fcie_reg(regs, 0x247940);
     uint16_t old_aes_status = ch_fcie_reg(regs, 0x2479fc);
+    uint16_t old_sha_ctrl = ch_fcie_reg(regs, CH_SHA_CTRL);
     ch_riu_state_write(opaque, offset, value, size);
+    if (offset <= 0x247948 && offset + size > 0x247948) {
+        ch_aes_filein = true;
+    }
+    if (offset < CH_SHA_STAT + 2 && offset + size > CH_SHA_STAT) {
+        ch_sha_status(regs);
+    }
+    if (offset <= CH_SHA_CTRL && offset + size > CH_SHA_CTRL) {
+        uint16_t now = ch_fcie_reg(regs, CH_SHA_CTRL);
+        if ((old_sha_ctrl ^ now) & 0x0080 && !(now & 0x0080)) {
+            ch_sha_reset_state(regs);
+        }
+        if (!(old_sha_ctrl & 0x0040) && (now & 0x0040)) {
+            ch_sha_ready = false;
+            ch_sha_status(regs);
+        }
+        if (!(old_sha_ctrl & 1) && (now & 1)) {
+            ch_sha_direct(regs);
+        }
+    }
     if (offset < 0x2479fe && offset + size > 0x2479fc) {
         regs[0x2479fc] = old_aes_status;
         regs[0x2479fd] = old_aes_status >> 8;
@@ -686,6 +872,7 @@ static void ch_m7322_reset(void *opaque)
     ch_emmc_state = CH_IDLE;
     ch_emmc_rca = 0;
     ch_ext_reset();
+    ch_sha_reset_state(regs);
 }
 
 static void ch_mstar_devices(MachineState *ms, int regshift)
@@ -697,6 +884,7 @@ static void ch_mstar_devices(MachineState *ms, int regshift)
                           regshift == 3 ? &ch_m7322_riu_ops : &ch_riu_state_ops, regs,
                           "ch-mstar-riu", CH_RIU_TEST_SIZE);
     if (regshift == 3) {
+        ch_riu_regs = regs;
         ch_m7322_reset(regs);
         qemu_register_reset(ch_m7322_reset, regs);
     } else {
@@ -842,6 +1030,10 @@ static uint64_t ch_xiu_read(void *opaque, hwaddr offset, unsigned size)
     for (i = 0; i < size; i++) {
         value |= (uint64_t)regs[offset + i] << (8 * i);
     }
+    if (ch_sha_stream && offset == 0x20) {
+        /* SHA streaming: accept one 16-byte W-FIFO entry per poll. */
+        value = (value & ~0x1ffULL) | 0x11;
+    }
     if (ch_sample_read(ch_xiu_samples, offset, size, value)) {
         qemu_log_mask(LOG_UNIMP, "ch-xiu: read offset=0x%" HWADDR_PRIx
                       " size=%u value=0x%" PRIx64 "\n", offset, size, value);
@@ -858,6 +1050,7 @@ static void ch_xiu_write(void *opaque, hwaddr offset, uint64_t value,
     for (i = 0; i < size; i++) {
         regs[offset + i] = value >> (8 * i);
     }
+    ch_sha_stream_feed(regs, offset, size);
     if (ch_sample_read(ch_xiu_writes, offset, size, value)) {
         qemu_log_mask(LOG_UNIMP, "ch-xiu: write offset=0x%" HWADDR_PRIx
                       " size=%u value=0x%" PRIx64 "\n", offset, size, value);
