@@ -13,7 +13,8 @@
 #   SEED_TEE        wrapped TEE seed file   (default: firmware/efuse-seed-tee.bin)
 #   QEMU_MEM        guest RAM size          (default: 1024M)
 #   SRAM_SIZE       experimental SRAM size  (default: 131072 = 128 KiB)
-#   UART_LOG        serial output file      (default: logs/sboot-uart.log)
+#   UART_LOG        serial output file      (default: live on stdio;
+#                   set to a path to log to file instead)
 #   TRACE_LOG       QEMU -D log file        (default: logs/sboot-trace.log)
 #
 # No timeout: Ctrl+C stops QEMU cleanly.
@@ -30,11 +31,16 @@ EMMC_BOOT1=${EMMC_BOOT1:-$CHIQ/backup_02_12_2026/mmcblk0boot1.bin}
 SEED_TEE=${SEED_TEE:-$ROOT/firmware/efuse-seed-tee.bin}
 QEMU_MEM=${QEMU_MEM:-1024M}
 SRAM_SIZE=${SRAM_SIZE:-131072}
-UART_LOG=${UART_LOG:-$ROOT/logs/sboot-uart.log}
+UART_LOG=${UART_LOG:-}
 TRACE_LOG=${TRACE_LOG:-$ROOT/logs/sboot-trace.log}
 
-mkdir -p "$(dirname "$UART_LOG")" "$(dirname "$TRACE_LOG")"
-: > "$UART_LOG"
+mkdir -p "$(dirname "$TRACE_LOG")"
+if [ -n "$UART_LOG" ]; then
+    : > "$UART_LOG"
+    SERIAL="file:$UART_LOG"
+else
+    SERIAL=stdio
+fi
 
 export CH_SRAM_SIZE=$SRAM_SIZE
 export CH_AES_EXPERIMENTAL=1
@@ -47,7 +53,7 @@ exec "$QEMU" \
     -M ch-emulator-m7322 \
     -accel tcg -m "$QEMU_MEM" \
     -display none -monitor none \
-    -serial "file:$UART_LOG" -nic none -no-reboot \
+    -serial "$SERIAL" -nic none -no-reboot \
     -d unimp,guest_errors -D "$TRACE_LOG" \
     -device "loader,file=$SBOOT_BIN,addr=0x1fc00000,force-raw=on" \
     -device "loader,addr=0x1fc00000,cpu-num=0" \
