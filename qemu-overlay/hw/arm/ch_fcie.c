@@ -10,6 +10,267 @@ static uint64_t ch_emmc_sectors[3];
 static uint32_t ch_emmc_block_count;
 static bool ch_emmc_reliable_write;
 
+/* Synthetic card: manufacturer, OEM, product, revision, serial. The CID
+ * also seeds the RPMB HMAC key derivation (host side GetHmacKey). */
+static const uint8_t ch_emmc_cid[16] = {
+    0x3f, 0x01, 0x00, 0x01, 'C', 'H', 'E', 'M', 'U', '0', 0x10, 0, 0, 0, 1, 0x91
+};
+
+/* RPMB partition (EXT_CSD[179] bits0-2 == 3). Each 512-byte wire block is
+ * a byte-reversed eMMC_RPMB_DATA struct; the u8_auth_key field carries
+ * HMAC-SHA256 over the reversed header+data region, keyed by the
+ * host-derived key (CID||zeros: our EFUSE-key AES ops are no-ops, so
+ * GetHmacKey leaves gu8_auto_key = CID + zero tail). */
+#define CH_RPMB_FRAMES 128
+static uint8_t ch_rpmb_data[CH_RPMB_FRAMES][256];
+static uint32_t ch_rpmb_wcnt = 1;
+static uint8_t ch_rpmb_req_rsp;
+static uint16_t ch_rpmb_req_addr;
+static bool ch_rpmb_pending;
+
+static bool ch_rpmb_active(void)
+{
+    return (ch_ext_csd[179] & 7) == 3;
+}
+
+static void ch_hmac_sha256(const uint8_t *key, unsigned klen,
+                           const uint8_t *msg, unsigned mlen, uint8_t out[32])
+{
+    uint8_t k_pad[64];
+    g_autofree uint8_t *inner = g_malloc(64 + mlen);
+    g_autofree uint8_t *digest = NULL;
+    g_autofree uint8_t *outer = g_malloc(64 + 32);
+    size_t dlen = 0;
+    Error *err = NULL;
+
+    memset(k_pad, 0, sizeof(k_pad));
+    memcpy(k_pad, key, klen > 64 ? 64 : klen);
+    for (unsigned i = 0; i < 64; i++) {
+        k_pad[i] ^= 0x36;
+    }
+    memcpy(inner, k_pad, 64);
+    memcpy(inner + 64, msg, mlen);
+    if (qcrypto_hash_bytes(QCRYPTO_HASH_ALGO_SHA256, (const char *)inner,
+                           64 + mlen, &digest, &dlen, &err) < 0 || dlen != 32) {
+        error_report("ch-rpmb: inner HMAC hash failed: %s",
+                     error_get_pretty(err));
+        error_free(err);
+        memset(out, 0, 32);
+        return;
+    }
+    error_free(err);
+    memset(k_pad, 0, sizeof(k_pad));
+    memcpy(k_pad, key, klen > 64 ? 64 : klen);
+    for (unsigned i = 0; i < 64; i++) {
+        k_pad[i] ^= 0x5c;
+    }
+    memcpy(outer, k_pad, 64);
+    memcpy(outer + 64, digest, 32);
+    g_free(digest);
+    digest = NULL;
+    dlen = 0;
+    err = NULL;
+    if (qcrypto_hash_bytes(QCRYPTO_HASH_ALGO_SHA256, (const char *)outer,
+                           64 + 32, &digest, &dlen, &err) < 0 || dlen != 32) {
+        error_report("ch-rpmb: outer HMAC hash failed: %s",
+                     error_get_pretty(err));
+        error_free(err);
+        memset(out, 0, 32);
+        return;
+    }
+    error_free(err);
+    memcpy(out, digest, 32);
+}
+
+/* input_key = byte-reverse of gu8_auto_key. Once the guest ran
+ * GetHmacKey, ch_rpmb_auto_key holds the real buffer; before that
+ * (first RPMB response) predict it: eMMC_GetCID writes au8_CID[1..15]
+ * = cid[1..15] into a zeroed 32-byte buffer and the EFUSEKEY0 AES op is
+ * a no-op, so auto_key = cid[1..15] || zeros. */
+static void ch_rpmb_input_key(uint8_t out[32])
+{
+    uint8_t ak[32];
+    memset(ak, 0, sizeof(ak));
+    if (ch_rpmb_auto_key_valid) {
+        memcpy(ak, ch_rpmb_auto_key, 32);
+    } else {
+        for (unsigned i = 0; i < 15; i++) {
+            ak[i] = ch_emmc_cid[i + 1];
+        }
+    }
+    for (unsigned i = 0; i < 32; i++) {
+        out[i] = ak[31 - i];
+    }
+}
+
+static uint16_t ch_rpmb_ld16(const uint8_t *p)
+{
+    return p[0] | ((uint16_t)p[1] << 8);
+}
+
+static void ch_rpmb_st16(uint8_t *p, uint16_t v)
+{
+    p[0] = v;
+    p[1] = v >> 8;
+}
+
+static void ch_rpmb_st32(uint8_t *p, uint32_t v)
+{
+    p[0] = v;
+    p[1] = v >> 8;
+    p[2] = v >> 16;
+    p[3] = v >> 24;
+}
+
+/* Preload RPMB frame 0 with an anti-rollback filesystem partition image.
+ * The host reverses the extracted 256-byte payload, so store the reverse
+ * of the desired partition image: fields sit at the tail of u8_data. */
+static void ch_rpmb_init_frame0(void)
+{
+    uint8_t want[256];
+    memset(want, 0, sizeof(want));
+    ch_rpmb_st32(want + 96, 0);                 /* uboot_version */
+    ch_rpmb_st32(want + 100, 0);                /* hash1_version */
+    ch_rpmb_st32(want + 104, 0);                /* teekeybank_version */
+    ch_rpmb_st32(want + 108, 0);                /* teeloader_version */
+    ch_rpmb_st32(want + 112, 0);                /* reeloader_version */
+    ch_rpmb_st32(want + 116, 0);                /* optee_version */
+    ch_rpmb_st32(want + 120, 0);                /* armfw_version */
+    ch_rpmb_st32(want + 124, 0x42525458);       /* FLAG_ANTIROLLBACK_INITIALIZED */
+    for (unsigned i = 0; i < 256; i++) {
+        ch_rpmb_data[0][i] = want[255 - i];
+    }
+}
+
+static bool ch_rpmb_frame0_ready;
+
+/* CMD25 data phase: the guest writes 512-byte request frames through the
+ * MIU DMA buffer. Wire format = byte-reversed eMMC_RPMB_DATA struct. */
+static void ch_rpmb_data_phase(uint8_t *regs)
+{
+    uint64_t addr = ch_fcie_reg(regs, 0x22260c) |
+                    ((uint64_t)ch_fcie_reg(regs, 0x222610) << 16);
+    uint32_t len = ch_fcie_reg(regs, 0x222614) |
+                   ((uint32_t)ch_fcie_reg(regs, 0x222618) << 16);
+    unsigned blocks = ch_fcie_reg(regs, 0x222620) & 0x1fff;
+    g_autofree uint8_t *wire = NULL;
+    bool wrote = false;
+
+    if (ch_fcie_reg(regs, 0x222624) != 512 || !blocks || blocks > 2 ||
+        len != blocks * 512u || addr > ch_miu0_size ||
+        len > ch_miu0_size - addr) {
+        qemu_log_mask(LOG_UNIMP, "ch-rpmb: bad write DMA addr=0x%" PRIx64
+                      " len=%u blocks=%u\n", addr, len, blocks);
+        regs[CH_FCIE_SD_STATUS] |= 0x20;
+        return;
+    }
+    wire = g_malloc(len);
+    if (address_space_read(&address_space_memory, 0x20000000ULL + addr,
+                           MEMTXATTRS_UNSPECIFIED, wire, len) != MEMTX_OK) {
+        regs[CH_FCIE_SD_STATUS] |= 0x20;
+        return;
+    }
+    for (unsigned b = 0; b < blocks; b++) {
+        uint8_t s[512];
+        for (unsigned i = 0; i < 512; i++) {
+            s[i] = wire[b * 512 + 511 - i];
+        }
+        uint16_t req = ch_rpmb_ld16(s);
+        uint16_t faddr = ch_rpmb_ld16(s + 6);
+        unsigned cnt = ch_rpmb_ld16(s + 4);
+        ch_rpmb_req_rsp = req;
+        ch_rpmb_req_addr = faddr;
+        qemu_log_mask(LOG_UNIMP, "ch-rpmb: req=0x%02x addr=%u cnt=%u\n",
+                      req, faddr, cnt);
+        if (req == 0x03) { /* AUTH_DATA_W */
+            for (unsigned k = 0; k < cnt && k < CH_RPMB_FRAMES; k++) {
+                unsigned fa = (faddr + k) & (CH_RPMB_FRAMES - 1);
+                memcpy(ch_rpmb_data[fa], s + 28, 256);
+            }
+            wrote = true;
+        }
+    }
+    if (wrote) {
+        ch_rpmb_wcnt++;
+    }
+}
+
+/* CMD18 in RPMB mode: synthesize response frames for the last request.
+ * Each 512-byte wire block is a reversed struct; the last block carries
+ * HMAC-SHA256(input_key, concat of every block's struct[0:284)). */
+static bool ch_rpmb_respond(uint8_t *regs)
+{
+    uint64_t addr = ch_fcie_reg(regs, 0x22260c) |
+                    ((uint64_t)ch_fcie_reg(regs, 0x222610) << 16);
+    uint32_t len = ch_fcie_reg(regs, 0x222614) |
+                   ((uint32_t)ch_fcie_reg(regs, 0x222618) << 16);
+    unsigned blocks = ch_fcie_reg(regs, 0x222620) & 0x1fff;
+    g_autofree uint8_t *msg = NULL;
+    g_autofree uint8_t *wire = NULL;
+    uint8_t key[32], mac[32];
+
+    if (!ch_rpmb_frame0_ready) {
+        ch_rpmb_init_frame0();
+        ch_rpmb_frame0_ready = true;
+    }
+    if (ch_fcie_reg(regs, 0x222624) != 512 || !blocks || blocks > 2 ||
+        len != blocks * 512u || addr > ch_miu0_size ||
+        len > ch_miu0_size - addr) {
+        qemu_log_mask(LOG_UNIMP, "ch-rpmb: bad read DMA addr=0x%" PRIx64
+                      " len=%u blocks=%u\n", addr, len, blocks);
+        return false;
+    }
+    msg = g_malloc(blocks * 284);
+    wire = g_malloc0(len);
+    /* Build each struct, then emit wire = byte-reversed struct. The
+     * firmware MACs wire[228:512) verbatim per block (= reverse of
+     * struct[0:284)) and reads the tag at wire[196:228) verbatim, so the
+     * auth_key field must hold the reversed digest. */
+    for (unsigned b = 0; b < blocks; b++) {
+        uint8_t s[512];
+        memset(s, 0, sizeof(s));
+        if (ch_rpmb_req_rsp == 0x04) { /* AUTH_DATA_R */
+            unsigned fa = (ch_rpmb_req_addr + b) & (CH_RPMB_FRAMES - 1);
+            ch_rpmb_st16(s + 0, 0x04);
+            memcpy(s + 28, ch_rpmb_data[fa], 256);
+        } else { /* RESULT_R / WRITE_CNT_VAL */
+            ch_rpmb_st16(s + 0, ch_rpmb_req_rsp);
+        }
+        ch_rpmb_st16(s + 2, 0);                    /* result = success */
+        ch_rpmb_st16(s + 4, blocks);
+        ch_rpmb_st16(s + 6, ch_rpmb_req_addr + b);
+        ch_rpmb_st32(s + 8, ch_rpmb_wcnt);
+        for (unsigned i = 0; i < 284; i++) {
+            msg[b * 284 + i] = s[283 - i];
+        }
+        memcpy(wire + b * 512, s, 512); /* reversed below, MAC pending */
+    }
+    ch_rpmb_input_key(key);
+    ch_hmac_sha256(key, 32, msg, blocks * 284, mac);
+    for (unsigned b = 0; b < blocks; b++) {
+        uint8_t *w = wire + b * 512;
+        /* struct was stored unreversed; reverse it now and inject the
+         * reversed MAC into the last block's auth_key field. */
+        uint8_t tmp[512];
+        memcpy(tmp, w, 512);
+        for (unsigned i = 0; i < 512; i++) {
+            w[i] = tmp[511 - i];
+        }
+    }
+    {
+        uint8_t *last = wire + (blocks - 1) * 512;
+        /* wire[196:228) must equal the digest: it maps to struct bytes
+         * 284..315 reversed, i.e. store reverse(mac) pre-reversal. The
+         * block is already reversed, so write mac directly at 196. */
+        memcpy(last + 196, mac, 32);
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-rpmb: respond req=0x%02x blocks=%u "
+                  "wcnt=%u key=%s\n", ch_rpmb_req_rsp, blocks, ch_rpmb_wcnt,
+                  ch_rpmb_auto_key_valid ? "captured" : "cid-guess");
+    return address_space_write(&address_space_memory, 0x20000000ULL + addr,
+                               MEMTXATTRS_UNSPECIFIED, wire, len) == MEMTX_OK;
+}
+
 void ch_emmc_open(void)
 {
     const char *path = getenv("CH_EMMC_IMAGE");
@@ -161,6 +422,15 @@ void ch_fcie_command(uint8_t *regs)
     regs[CH_FCIE_CTRL] &= ~0x40;
     qemu_log_mask(LOG_UNIMP, "ch-fcie: job CMD%u ctrl=0x%04x mode=0x%04x state=%u\n",
                   cmd, ctrl, ch_fcie_reg(regs, 0x22262c), ch_emmc_state);
+    /* RPMB write data phase: DAT_EN|DAT_DIR_W job following a CMD25
+     * command. No command index is involved; the FIFO still holds 25. */
+    if ((ctrl & 0x1e) == 0x18 && ch_rpmb_pending) {
+        ch_rpmb_pending = false;
+        ch_rpmb_data_phase(regs);
+        regs[CH_FCIE_EVENT] |= 1;
+        regs[CH_FCIE_EVENT] |= 2;
+        return;
+    }
     if (!(ctrl & 4) || ((ctrl & 8) && cmd != 8 && cmd != 17 && cmd != 18)) {
         qemu_log_mask(LOG_UNIMP, "ch-fcie: unsupported data job\n");
         regs[CH_FCIE_SD_STATUS] |= 0x20;
@@ -240,6 +510,25 @@ void ch_fcie_command(uint8_t *regs)
             allowed) {
             ch_ext_csd[index] = next;
             ch_fcie_r1(regs, cmd);
+            if (index == 179 && old == 0xb) {
+                /* RPMB session just ended: dump the firmware's HMAC
+                 * buffers (golden/from_eMMC/auto_key/input_key). */
+                static const char *names[4] = {
+                    "golden", "fromEmmc", "auto", "in"
+                };
+                for (unsigned r = 0; r < 4; r++) {
+                    uint8_t dbg[32];
+                    char hex[65];
+                    address_space_read(&address_space_memory,
+                        0x20000000ULL + 0x120a00 + r * 0x20,
+                        MEMTXATTRS_UNSPECIFIED, dbg, 32);
+                    for (unsigned i = 0; i < 32; i++) {
+                        snprintf(hex + i * 2, 3, "%02x", dbg[i]);
+                    }
+                    qemu_log_mask(LOG_UNIMP, "ch-rpmb: %s=%s\n",
+                                  names[r], hex);
+                }
+            }
             /* Synchronous R1b: card is already ready when command ends. */
             regs[CH_FCIE_SD_STATUS] &= ~0x40;
             regs[CH_FCIE_EVENT] |= 0x10;
@@ -270,7 +559,14 @@ void ch_fcie_command(uint8_t *regs)
     } else if ((cmd == 17 || cmd == 18) && (ctrl & 0x1e) == 0x0e &&
                ch_emmc_state == CH_TRAN) {
         ch_fcie_r1(regs, cmd);
-        if (!(ctrl & 0x20) && !(regs[0x22262c] & 0x10) &&
+        if (cmd == 18 && ch_rpmb_active()) {
+            if (ch_rpmb_respond(regs)) {
+                regs[CH_FCIE_EVENT] |= 1;
+            } else {
+                regs[CH_FCIE_SD_STATUS] |= 0x20;
+                regs[CH_FCIE_EVENT] |= 4;
+            }
+        } else if (!(ctrl & 0x20) && !(regs[0x22262c] & 0x10) &&
             ch_fcie_read_dma(regs, cmd, arg)) {
             regs[CH_FCIE_EVENT] |= 1;
         } else {
@@ -280,6 +576,12 @@ void ch_fcie_command(uint8_t *regs)
         }
         ch_emmc_block_count = 0;
         ch_emmc_reliable_write = false;
+    } else if (cmd == 25 && (ctrl & 0x1e) == 0x06 &&
+               ch_emmc_state == CH_TRAN && ch_rpmb_active()) {
+        /* RPMB request frame: R1 now, payload arrives in the DAT_EN|
+         * DAT_DIR_W job that follows. */
+        ch_rpmb_pending = true;
+        ch_fcie_r1(regs, cmd);
     } else if (cmd == 23 && (ctrl & 2) && ch_emmc_state == CH_TRAN &&
                (arg & 0xffffu) && !(arg & 0x7fff0000u)) {
         ch_emmc_block_count = arg & 0xffffu;

@@ -1,0 +1,143 @@
+diff --git a/system/memory.c b/system/memory.c
+index 85f6834..d625881 100644
+--- a/system/memory.c
++++ b/system/memory.c
+@@ -34,6 +34,8 @@
+ #include "hw/boards.h"
+ #include "migration/vmstate.h"
+ #include "exec/address-spaces.h"
++#include "hw/core/cpu.h"
++#include "target/arm/cpu.h"
+ 
+ //#define DEBUG_UNASSIGNED
+ 
+@@ -1412,10 +1414,20 @@ bool memory_region_access_valid(MemoryRegion *mr,
+ {
+     if (mr->ops->valid.accepts
+         && !mr->ops->valid.accepts(mr->opaque, addr, size, is_write, attrs)) {
+-        qemu_log_mask(LOG_GUEST_ERROR, "Invalid %s at addr 0x%" HWADDR_PRIX
+-                      ", size %u, region '%s', reason: rejected\n",
+-                      is_write ? "write" : "read",
+-                      addr, size, memory_region_name(mr));
++        static int rej_count;
++        if (rej_count < 40) {
++            rej_count++;
++            qemu_log_mask(LOG_GUEST_ERROR, "Invalid %s at addr 0x%" HWADDR_PRIX
++                          ", size %u, region '%s', reason: rejected\n",
++                          is_write ? "write" : "read",
++                          addr, size, memory_region_name(mr));
++            if (current_cpu) {
++                CPUARMState *env = &(ARM_CPU(current_cpu)->env);
++                qemu_log_mask(LOG_GUEST_ERROR,
++                              "  pc=0x%08x lr=0x%08x sp=0x%08x\n",
++                              env->regs[15], env->regs[14], env->regs[13]);
++            }
++        }
+         return false;
+     }
+ 
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index 6787018..3000750 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -11628,6 +11628,34 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
+         }
+         break;
+     case EXCP_SMC:
++        /* ch-emulator: the guest's BL31 handoff is `smc #0` with
++         * r0=boot_params and r1=armfw entry. There is no secure monitor
++         * behind the vector, so emulate the monitor's tail jump.
++         * PSCI function ids live in r0 (0x84xxxxxx/0xC4xxxxxx) — leave
++         * those to the normal path. */
++        if (cs->exception_index == EXCP_SMC && env->regs[1] &&
++            (env->regs[0] & 0xFF000000) != 0x84000000 &&
++            (env->regs[0] & 0xFF000000) != 0xC4000000) {
++            qemu_log_mask(LOG_UNIMP,
++                          "ch-smc: emulated BL31 jump pc=0x%x r0=0x%x "
++                          "r1=0x%x r2=0x%x r3=0x%x thumb=%d\n",
++                          env->regs[15], env->regs[0], env->regs[1],
++                          env->regs[2], env->regs[3], env->thumb);
++            /* The payload at r1 is ARM Trusted Firmware BL31: AArch64 code
++             * running at EL3. A real secure monitor would have switched
++             * exception level/state and provided SP_EL3; emulate that here
++             * instead of jumping in AArch32. */
++            aarch64_sync_32_to_64(env);
++            env->aarch64 = true;
++            pstate_write(env, PSTATE_DAIF | PSTATE_MODE_EL3h);
++            env->sp_el[3] = 0x5e83f000;   /* scratch stack in armfw range */
++            aarch64_restore_sp(env, 3);
++            env->pc = env->regs[1];
++            if (tcg_enabled()) {
++                helper_rebuild_hflags_a64(env, 3);
++            }
++            return;
++        }
+         new_mode = ARM_CPU_MODE_MON;
+         addr = 0x08;
+         mask = CPSR_A | CPSR_I | CPSR_F;
+@@ -12602,6 +12630,25 @@ static inline uint8_t do_usad(uint8_t a, uint8_t b)
+     }
+ }
+ 
++uint64_t HELPER(ch_midr_el1)(CPUARMState *env)
++{
++    /*
++     * The emulated machine uses an AArch32 CPU model (cortex-a15) so that
++     * the AArch32 sboot stage boots, but the M7322's real application
++     * processors are Cortex-A55. EL3 firmware (armfw/BL31) identifies the
++     * CPU via MIDR_EL1 and matches it against its cpu_ops table, which
++     * only contains ARMv8 part numbers. Report the real chip's MIDR
++     * (Cortex-A55, implementer 0x41 partnum 0xd05) so the lookup succeeds.
++     */
++    return 0x410fd050;
++}
++
++uint64_t HELPER(ch_mpidr_el1)(CPUARMState *env)
++{
++    /* Single application processor; report core 0 of cluster 0. */
++    return mpidr_read_val(env);
++}
++
+ /* Unsigned sum of absolute byte differences.  */
+ uint32_t HELPER(usad8)(uint32_t a, uint32_t b)
+ {
+diff --git a/target/arm/helper.h b/target/arm/helper.h
+index 58919b6..3035c37 100644
+--- a/target/arm/helper.h
++++ b/target/arm/helper.h
+@@ -88,6 +88,8 @@ DEF_HELPER_3(set_cp_reg, void, env, cptr, i32)
+ DEF_HELPER_2(get_cp_reg, i32, env, cptr)
+ DEF_HELPER_3(set_cp_reg64, void, env, cptr, i64)
+ DEF_HELPER_2(get_cp_reg64, i64, env, cptr)
++DEF_HELPER_FLAGS_1(ch_midr_el1, TCG_CALL_NO_RWG_SE, i64, env)
++DEF_HELPER_FLAGS_1(ch_mpidr_el1, TCG_CALL_NO_RWG_SE, i64, env)
+ 
+ DEF_HELPER_2(get_r13_banked, i32, env, i32)
+ DEF_HELPER_3(set_r13_banked, void, env, i32, i32)
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index 422445a..124af66 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -2303,6 +2303,22 @@ static void handle_sys(DisasContext *s, bool isread,
+         qemu_log_mask(LOG_UNIMP, "%s access to unsupported AArch64 "
+                       "system register op0:%d op1:%d crn:%d crm:%d op2:%d\n",
+                       isread ? "read" : "write", op0, op1, crn, crm, op2);
++        /*
++         * ch-emulator: the AArch32-only CPU model lacks ARM_FEATURE_V8, so
++         * the AArch64 ID registers (MIDR_EL1/MPIDR_EL1, S3_0_C0_C0_x) are
++         * absent from cp_regs. Serve them directly so that EL3 firmware
++         * CPU-identification does not take an exception on every read.
++         */
++        if (isread && op0 == 3 && op1 == 0 && crn == 0 && crm == 0 &&
++            (op2 == 0 || op2 == 5)) {
++            tcg_rt = cpu_reg(s, rt);
++            if (op2 == 0) {
++                gen_helper_ch_midr_el1(tcg_rt, tcg_env);
++            } else {
++                gen_helper_ch_mpidr_el1(tcg_rt, tcg_env);
++            }
++            return;
++        }
+         gen_sysreg_undef(s, isread, op0, op1, op2, crn, crm, rt);
+         return;
+     }

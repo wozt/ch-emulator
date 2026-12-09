@@ -33,6 +33,18 @@
 /* M7322 MIU pipe handshake: immediate completion in the coherent model. */
 #define CH_MIU_FIRE 0x203114
 #define CH_MIU_DONE 0x203140
+
+/* Local BDMA (SBoot _memcpy): src/dst/len as u16 lo/hi pairs, fire+status. */
+#define CH_BDMA_FIRE   0x201200
+#define CH_BDMA_STAT   0x201204
+#define CH_BDMA_CFG    0x201208
+#define CH_BDMA_DIR    0x20120c
+#define CH_BDMA_SRC_LO 0x201210
+#define CH_BDMA_SRC_HI 0x201214
+#define CH_BDMA_DST_LO 0x201218
+#define CH_BDMA_DST_HI 0x20121c
+#define CH_BDMA_LEN_LO 0x201220
+#define CH_BDMA_LEN_HI 0x201224
 #define CH_FCIE_EVENT 0x222600
 #define CH_FCIE_INT_EN 0x222604
 #define CH_FCIE_CTRL 0x222630
@@ -99,6 +111,11 @@ extern uint32_t ch_rsa_ram[256];
 extern uint32_t ch_rsa_ind_ptr;
 extern uint16_t ch_rsa_ind_d0;
 extern bool ch_rsa_ind_armed, ch_rsa_ind_d0_v;
+/* RPMB HMAC key material: gu8_auto_key captured from the guest when the
+ * GetHmacKey AES-ECB op runs (EFUSEKEY0 is a no-op, so it stays the
+ * CID-derived plaintext). ch_fcie.c falls back to a CID guess. */
+extern uint8_t ch_rpmb_auto_key[32];
+extern bool ch_rpmb_auto_key_valid;
 
 /* Machine helpers (ch_emulator.c). */
 ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base);

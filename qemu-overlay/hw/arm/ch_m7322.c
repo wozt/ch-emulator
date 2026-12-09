@@ -27,6 +27,11 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
     if (offset == 0x1d54 && size == 4 && value == 0xbabe) {
         value = 0xdead;
     }
+    if (offset >= 0x72b8 && offset < 0x72d8) {
+        qemu_log_mask(LOG_UNIMP, "ch-str: write offset=0x%" HWADDR_PRIx
+                      " size=%u value=0x%llx\n", offset, size,
+                      (unsigned long long)value);
+    }
     ch_riu_state_write(opaque, offset, value, size);
     if (offset < CH_RSA_STAT + 2 && offset + size > CH_RSA_STAT) {
         regs[CH_RSA_STAT] = regs[CH_RSA_STAT + 1] = 0;
@@ -64,6 +69,19 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                      ((uint32_t)(d1 & 0xff) << 8) | (uint32_t)(d1 >> 8);
         if (ch_rsa_ind_ptr < 256) {
             ch_rsa_ram[ch_rsa_ind_ptr] = v;
+        }
+        if (getenv("CH_RSA_DEBUG")) {
+            CPUState *cs = first_cpu;
+            ARMCPU *ac = ARM_CPU(cs);
+            CPUARMState *env = &ac->env;
+            qemu_log_mask(LOG_UNIMP,
+                "ch-rsa: ind w%03x=%08x pc=%x lr=%x sp=%x r0=%x r1=%x r2=%x "
+                "r3=%x r4=%x r5=%x r6=%x r7=%x r8=%x r9=%x r10=%x r11=%x r12=%x\n",
+                ch_rsa_ind_ptr, v, env->regs[15], env->regs[14], env->regs[13],
+                env->regs[0], env->regs[1], env->regs[2], env->regs[3],
+                env->regs[4], env->regs[5], env->regs[6], env->regs[7],
+                env->regs[8], env->regs[9], env->regs[10], env->regs[11],
+                env->regs[12]);
         }
         ch_rsa_ind_ptr++;
         ch_rsa_ind_d0_v = false;
@@ -144,6 +162,38 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
             regs[CH_MIU_DONE + 1] &= ~0x10;
         }
     }
+    /* Local BDMA (SBoot _memcpy on M7332/M7621-class builds): the firmware
+     * programs src/dst/len as u16 pairs then fires offset 0x201200 and
+     * polls status 0x201204 for bit3. Without this the keybank memcpy
+     * silently drops and _gTEEKeybank stays zero -> AUTH_ARMFW_FAIL.
+     * Addresses are __BA2PA physical addresses: MIU0 PA p maps to the
+     * CPU-visible bus address p + 0x20000000 (MIU1 PA 0x8xxxxxxx maps to
+     * 0xAxxxxxxx the same way). */
+    if (offset == CH_BDMA_FIRE && size == 1 && (value & 1)) {
+        uint32_t src = ch_fcie_reg(regs, CH_BDMA_SRC_LO) |
+                       ((uint32_t)ch_fcie_reg(regs, CH_BDMA_SRC_HI) << 16);
+        uint32_t dst = ch_fcie_reg(regs, CH_BDMA_DST_LO) |
+                       ((uint32_t)ch_fcie_reg(regs, CH_BDMA_DST_HI) << 16);
+        uint32_t len = ch_fcie_reg(regs, CH_BDMA_LEN_LO) |
+                       ((uint32_t)ch_fcie_reg(regs, CH_BDMA_LEN_HI) << 16);
+        uint8_t *buf = g_malloc(len ? len : 1);
+        if (len &&
+            address_space_rw(&address_space_memory, src + 0x20000000ULL,
+                             MEMTXATTRS_UNSPECIFIED, buf, len, false) == MEMTX_OK &&
+            address_space_rw(&address_space_memory, dst + 0x20000000ULL,
+                             MEMTXATTRS_UNSPECIFIED, buf, len, true) == MEMTX_OK) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-bdma: copy %u bytes 0x%x -> 0x%x\n",
+                          len, src, dst);
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "ch-bdma: copy failed src=0x%x dst=0x%x len=%u\n",
+                          src, dst, len);
+        }
+        g_free(buf);
+        regs[CH_BDMA_STAT] |= 0x08; /* done */
+        regs[CH_BDMA_STAT] &= ~0x01; /* not busy */
+    }
 }
 
 static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
@@ -166,6 +216,29 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
         int bit = 15 - 8 * (int)(offset - 0x202400);
         if (bit >= 0 && bit < 64) {
             value |= 1ULL << bit;
+        }
+    }
+    if (offset >= 0x72b8 && offset < 0x72d8) {
+        qemu_log_mask(LOG_UNIMP, "ch-str: read offset=0x%" HWADDR_PRIx
+                      " size=%u raw=0x%llx\n", offset, size,
+                      (unsigned long long)value);
+    }
+    /* Boot-mode strap at 0x1F001CE0: the TEE loader's is_str helper reads a
+     * u16 here and reports STR-present when (val & 0xF000) != 0xF000. With
+     * our zeroed regs that made _gIsStr=1, and since the armfw/optee headers
+     * carry warmboot_mode=2 (strmode!=0, authmode!=AESCBC_MAC) the loader
+     * took the STR early-return and never loaded the bodies. Report the
+     * cold-boot pattern so the normal load path runs. */
+    if (offset == 0x1ce0 && size == 2) {
+        value |= 0xf000;
+    }
+    /* STR flag at 0x1F0072C8 (ns_uboot_is_str reads a u16 there and checks
+     * the high byte for 0x55/0x66). Our machine only ever cold-boots:
+     * report no suspend-resume request or the loader takes the STR path
+     * and skips loading the armfw/optee bodies entirely. */
+    for (unsigned i = 0; i < size; i++) {
+        if (offset + i == 0x72c9) {
+            value &= ~(0xffULL << (8 * i));
         }
     }
     return value;
@@ -289,6 +362,40 @@ static void ch_boot_window_init(MachineState *ms)
     }
 }
 
+/* Debug: pass-through watch on the SBoot .bss keybank area
+ * (0x20103000..0x20106000 covers u8TmpBuf tail and both keybanks).
+ * Enabled with CH_BSS_WATCH=1; logs every write with the guest PC. */
+static uint8_t *ch_bss_host;
+
+static uint64_t ch_bss_watch_read(void *opaque, hwaddr offset, unsigned size)
+{
+    uint64_t v = 0;
+    memcpy(&v, ch_bss_host + offset, size);
+    return v;
+}
+
+static void ch_bss_watch_write(void *opaque, hwaddr offset, uint64_t value,
+                               unsigned size)
+{
+    CPUState *cs = first_cpu;
+    ARMCPU *ac = ARM_CPU(cs);
+    CPUARMState *env = &ac->env;
+    qemu_log_mask(LOG_UNIMP,
+        "ch-bss: write %03x=%0*llx sz=%u pc=%x lr=%x r0=%x r1=%x r2=%x r3=%x\n",
+        (unsigned)offset, size * 2, (unsigned long long)value, size,
+        env->regs[15], env->regs[14],
+        env->regs[0], env->regs[1], env->regs[2], env->regs[3]);
+    memcpy(ch_bss_host + offset, &value, size);
+}
+
+static const MemoryRegionOps ch_bss_watch_ops = {
+    .read = ch_bss_watch_read,
+    .write = ch_bss_watch_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 8 },
+};
+
 /* The mask ROM provides the initial stack before jumping to SBoot; model it
  * as the top of the SRAM window. SBoot later moves SP to DRAM itself. */
 static ARMCPU *ch_m7322_boot_cpu;
@@ -332,6 +439,15 @@ static void ch_m7322_start(MachineState *ms)
     ch_mstar_devices(ms, 3);
     ch_xiu_init(ms);
     ch_timer_init(ms);
+    if (getenv("CH_BSS_WATCH")) {
+        ch_bss_host = memory_region_get_ram_ptr(ms->ram) + 0x103000;
+        MemoryRegion *w = g_new0(MemoryRegion, 1);
+        memory_region_init_io(w, OBJECT(ms), &ch_bss_watch_ops, NULL,
+                              "ch-bss-watch", 0x3000);
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            0x20103000ULL, w, 1);
+        qemu_log_mask(LOG_UNIMP, "ch-bss: watch 0x20103000..0x20106000\n");
+    }
 }
 
 static void ch_m7322_init(MachineClass *mc)

@@ -15,10 +15,34 @@ static uint32_t ch_aes_pair(const uint8_t *regs, hwaddr offset)
  * compile-time constant 0xAA*16 with EFUSEKEY0. Its result is a fixed
  * per-device value; CH_EFUSE_SEED_TEE points to a 16-byte file holding
  * it (extracted once from real hardware, never committed). */
+uint8_t ch_rpmb_auto_key[32];
+bool ch_rpmb_auto_key_valid;
+
 static void ch_aes_secret(uint8_t *regs, uint32_t src, uint32_t dst,
                           uint32_t len, uint16_t mode)
 {
     g_autofree uint8_t *buf = g_malloc0(len ? len : 16);
+    /* GetHmacKey(): AES-ECB encrypt of the 32-byte auto_key buffer with
+     * EFUSEKEY0. The engine is a no-op here, so the buffer still holds
+     * the CID-derived plaintext - snapshot it for the RPMB HMAC. */
+    if (len == 32 && mode == 0x8100 &&
+        address_space_read(&address_space_memory, 0x20000000ULL + src,
+                           MEMTXATTRS_UNSPECIFIED, ch_rpmb_auto_key, 32)
+            == MEMTX_OK) {
+        ch_rpmb_auto_key_valid = true;
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-aesdma: captured RPMB auto_key "
+                      "%02x%02x%02x%02x%02x%02x%02x%02x"
+                      "%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                      ch_rpmb_auto_key[0], ch_rpmb_auto_key[1],
+                      ch_rpmb_auto_key[2], ch_rpmb_auto_key[3],
+                      ch_rpmb_auto_key[4], ch_rpmb_auto_key[5],
+                      ch_rpmb_auto_key[6], ch_rpmb_auto_key[7],
+                      ch_rpmb_auto_key[8], ch_rpmb_auto_key[9],
+                      ch_rpmb_auto_key[10], ch_rpmb_auto_key[11],
+                      ch_rpmb_auto_key[12], ch_rpmb_auto_key[13],
+                      ch_rpmb_auto_key[14], ch_rpmb_auto_key[15]);
+    }
     bool match = len == 16 && src == dst &&
                  ch_fcie_reg(regs, 0x247978) == 0x1000 &&
                  mode == 0xa100 &&

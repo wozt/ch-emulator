@@ -17,6 +17,7 @@ LINE = ("arm_ss.add(when: 'CONFIG_PL011', if_true: files(%s))\n"
 ANCHOR = "hw_arch += {'arm': arm_ss}"
 LEGACY_LINE = ("arm_ss.add(when: 'CONFIG_PL011', if_true: files('ch_emulator.c'))\n")
 OVERLAY_DIR = ROOT / 'qemu-overlay/hw/arm'
+CORE_PATCH = ROOT / 'qemu-overlay/patches/ch-core.patch'
 
 
 def run(*cmd, cwd=None):
@@ -109,6 +110,16 @@ def install_overlay(source, overlay_dir):
     if 'ch_emulator.c' in original.replace(LINE, '').replace(LEGACY_LINE, ''):
         raise RuntimeError('Conflicting board Meson entry')
 
+    # Stamp of contents this script previously installed; lets iterative
+    # rebuilds overwrite our own generated files while still refusing to
+    # clobber unknown vendor sources.
+    import json
+    stamp_path = meson.parent / '.ch-overlay-installed.json'
+    try:
+        installed = json.loads(stamp_path.read_text())
+    except (OSError, ValueError):
+        installed = {}
+
     pending = []
 
     for path in paths:
@@ -122,7 +133,9 @@ def install_overlay(source, overlay_dir):
             current = dest.read_bytes()
             if current == board:
                 continue
-            if hashlib.sha256(current).hexdigest() not in allowed:
+            digest = hashlib.sha256(current).hexdigest()
+            if (digest not in allowed and
+                    installed.get(dest.name) != digest):
                 raise RuntimeError(
                     f'Conflicting board source: {dest}'
                 )
@@ -132,6 +145,8 @@ def install_overlay(source, overlay_dir):
     # Complete validation before writing any file.
     for dest, board in pending:
         dest.write_bytes(board)
+        installed[dest.name] = hashlib.sha256(board).hexdigest()
+    stamp_path.write_text(json.dumps(installed, indent=1, sort_keys=True) + '\n')
 
     if LINE not in original:
         meson.write_text(
@@ -139,6 +154,29 @@ def install_overlay(source, overlay_dir):
                 ANCHOR, LINE + ANCHOR
             )
         )
+
+
+def install_core_patch(source, patch_path):
+    """Apply surgical edits to upstream QEMU sources (target/arm, system).
+
+    The board overlay only replaces hw/arm files; CPU/sysreg fixes live
+    outside it. The patch is stored in the repo so a fresh vendor clone
+    can be brought to the same state. Idempotent: skips when already
+    applied (reverse check succeeds)."""
+    if not patch_path.exists():
+        raise RuntimeError(f'Missing core patch: {patch_path}')
+    fwd = subprocess.run(['git', 'apply', '--check', str(patch_path)],
+                         cwd=source, capture_output=True)
+    if fwd.returncode == 0:
+        run('git', 'apply', str(patch_path), cwd=source)
+        return
+    rev = subprocess.run(['git', 'apply', '--check', '--reverse',
+                          str(patch_path)], cwd=source, capture_output=True)
+    if rev.returncode == 0:
+        return
+    raise RuntimeError(
+        'Core patch does not apply cleanly to vendor/qemu:\n'
+        + fwd.stderr.decode(errors='replace'))
 
 
 def main():
@@ -153,6 +191,7 @@ def main():
     if head != tag:
         raise RuntimeError(f'Expected exact checkout {TAG}; refusing overlay')
     install_overlay(SOURCE, OVERLAY_DIR)
+    install_core_patch(SOURCE, CORE_PATCH)
     if args.prepare_only:
         return
     BUILD.mkdir(parents=True, exist_ok=True)
