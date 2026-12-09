@@ -890,10 +890,44 @@ static void ch_xiu_init(MachineState *ms)
     qemu_register_reset(ch_xiu_reset, regs);
 }
 
+/* SDK confirms SRAM base; capacity is an experimental configuration. */
+static void ch_boot_window_init(MachineState *ms)
+{
+    const char *path = g_getenv("CH_BOOT_WINDOW_IMAGE");
+    const char *size_arg = g_getenv("CH_SRAM_SIZE");
+    uint64_t size = 64 * 1024;
+    struct stat st;
+    MemoryRegion *mr;
+    if (size_arg && *size_arg) {
+        char *end;
+        size = g_ascii_strtoull(size_arg, &end, 0);
+        if (*end || size < 0x3000 || size > 4 * 1024 * 1024 || size % 4096) {
+            error_report("ch-emulator: invalid SRAM size");
+            exit(EXIT_FAILURE);
+        }
+    }
+    mr = g_new0(MemoryRegion, 1);
+    memory_region_init_ram_nomigrate(mr, OBJECT(ms), "ch-sram", size, &error_fatal);
+    if (path && *path) {
+        int fd = open(path, O_RDONLY | O_NONBLOCK);
+        if (fd < 0 || fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+            st.st_size < 4 || (uint64_t)st.st_size > size || st.st_size % 4 ||
+            pread(fd, memory_region_get_ram_ptr(mr), st.st_size, 0) != st.st_size) {
+            error_report("ch-emulator: invalid SRAM snapshot");
+            exit(EXIT_FAILURE);
+        }
+        close(fd);
+    }
+    memory_region_add_subregion(get_system_memory(), 0x1fc00000ULL, mr);
+    qemu_log_mask(LOG_GUEST_ERROR, "ch-sram: mapped %" PRIu64
+                  " bytes read/write at 0x1fc00000 (experimental size)\n", size);
+}
+
 /* SDK MIU0 bus base; size is a bring-up choice, not measured silicon. */
 static void ch_m7322_start(MachineState *ms)
 {
     ch_emmc_open();
+    ch_boot_window_init(ms);
     ARMCPU *cpu = ch_cpu_ram_at(ms, 0x20000000ULL);
     DeviceState *gic = qdev_new(TYPE_ARM_GIC);
     SysBusDevice *bus = SYS_BUS_DEVICE(gic);

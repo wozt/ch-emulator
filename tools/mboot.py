@@ -45,6 +45,8 @@ def main():
     p.add_argument('image', type=Path)
     p.add_argument('--m7322', action='store_true')
     p.add_argument('--emmc', type=Path, help='raw eMMC user-area image, read-only')
+    p.add_argument('--boot-window', type=Path, help='optional initial SRAM snapshot (source file read-only)')
+    p.add_argument('--sram-size', type=lambda s: int(s, 0), default=65536, help='experimental SRAM capacity in bytes')
     p.add_argument('--run', action='store_true')
     p.add_argument('--address', type=lambda s: int(s, 0))
     p.add_argument('--entry', type=lambda s: int(s, 0))
@@ -95,6 +97,16 @@ def main():
         import os
         env = os.environ.copy()
         env.pop('CH_EMMC_IMAGE', None)
+        env.pop('CH_BOOT_WINDOW_IMAGE', None)
+        env.pop('CH_SRAM_SIZE', None)
+        if a.m7322:
+            if not 0x3000 <= a.sram_size <= 4 * 1024 * 1024 or a.sram_size % 4096:
+                p.error('--sram-size must be page-aligned, between 12 KiB and 4 MiB')
+            env['CH_SRAM_SIZE'] = str(a.sram_size)
+        if a.boot_window:
+            if not a.m7322 or not a.boot_window.is_file() or not 4 <= a.boot_window.stat().st_size <= a.sram_size or a.boot_window.stat().st_size % 4:
+                p.error('--boot-window requires M7322 and a regular 4-byte-aligned snapshot fitting SRAM')
+            env['CH_BOOT_WINDOW_IMAGE'] = str(a.boot_window.resolve())
         if a.emmc:
             if not a.m7322 or not a.emmc.is_file() or a.emmc.stat().st_size < 512 or a.emmc.stat().st_size % 512:
                 p.error('--emmc requires M7322 and a sector-aligned regular image')
