@@ -546,17 +546,19 @@ static void ch_aes_observe(uint8_t *regs)
                   "ch-aesdma: observed start ctrl=0x%04x mode=0x%04x "
                   "src=0x%08" PRIx32 " dst=0x%08" PRIx32
                   " len=%" PRIu32 " end=0x%08" PRIx32
-                  " bounds=%s (not executed)\n",
+                  " bounds=%s\n",
                   ch_fcie_reg(regs, 0x247940),
                   ch_fcie_reg(regs, 0x247944), src, dst, len, end,
                   valid ? "valid" : "invalid");
 
-    /* Experimental software-key layout only. Never assume a hardware key
-     * selector or signal an unverified hardware completion bit. */
+    /* Experimental software-key ECB only; 0x8300 and DONE are
+     * compatibility hypotheses from related SigmaStar hardware. */
+    regs[0x2479fc] &= ~1;
+    uint16_t mode = ch_fcie_reg(regs, 0x247944);
     if (!valid || len > 16 * 1024 * 1024 ||
-        ch_fcie_reg(regs, 0x247944) != 0x0300 ||
+        (mode != 0x0300 && mode != 0x8300) ||
         ch_fcie_reg(regs, 0x247940) != 0x0101 ||
-        ch_fcie_reg(regs, 0x247978) != 0 ||
+        (ch_fcie_reg(regs, 0x247978) & ~0x0080) != 0 ||
         ch_fcie_reg(regs, 0x24797c) != 0 ||
         ch_fcie_reg(regs, 0x2479dc) != 0 ||
         ch_fcie_reg(regs, 0x2479e4) != 0 ||
@@ -585,8 +587,11 @@ static void ch_aes_observe(uint8_t *regs)
         qcrypto_cipher_free(cipher);
     }
     error_free(err);
-    qemu_log_mask(LOG_UNIMP, "ch-aesdma: experimental ECB %s; status unchanged\n",
-                  ok ? "computed" : "failed");
+    if (ok) {
+        regs[0x2479fc] |= 1;
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-aesdma: experimental ECB %s; done=%u\n",
+                  ok ? "computed" : "failed", ok ? 1 : 0);
 }
 
 static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
@@ -600,9 +605,19 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
     uint8_t old_status_hi = regs[CH_FCIE_SD_STATUS + 1];
     unsigned i;
 
+    uint16_t old_aes_ctrl = ch_fcie_reg(regs, 0x247940);
+    uint16_t old_aes_status = ch_fcie_reg(regs, 0x2479fc);
     ch_riu_state_write(opaque, offset, value, size);
+    if (offset < 0x2479fe && offset + size > 0x2479fc) {
+        regs[0x2479fc] = old_aes_status;
+        regs[0x2479fd] = old_aes_status >> 8;
+    }
     if (offset <= 0x247940 && offset + size > 0x247940 &&
-        (regs[0x247940] & 1)) {
+        (regs[0x247940] & 0x80)) {
+        regs[0x2479fc] = 0;
+        regs[0x2479fd] = 0;
+    } else if (offset <= 0x247940 && offset + size > 0x247940 &&
+               !(old_aes_ctrl & 1) && (regs[0x247940] & 1)) {
         ch_aes_observe(regs);
     }
     /* Event bits are hardware-owned; guest writes only acknowledge them. */
