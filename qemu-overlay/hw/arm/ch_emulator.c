@@ -221,6 +221,122 @@ DEFINE_MACHINE("ch-emulator-riu-state", ch_riu_state_init)
 #define CH_MIU_DONE 0x203140
 #define CH_FCIE_EVENT 0x222600
 #define CH_FCIE_INT_EN 0x222604
+#define CH_FCIE_CTRL 0x222630
+#define CH_FCIE_SD_STATUS 0x222634
+#define CH_FCIE_FIFO 0x222680
+enum ChEmmcState { CH_IDLE, CH_READY, CH_IDENT, CH_STBY, CH_TRAN };
+static enum ChEmmcState ch_emmc_state;
+static uint16_t ch_emmc_rca;
+static uint8_t ch_ext_csd[512];
+static uint64_t ch_miu0_size;
+static int ch_emmc_fd = -1;
+static uint64_t ch_emmc_sectors;
+static uint32_t ch_emmc_block_count;
+static bool ch_emmc_reliable_write;
+
+static void ch_emmc_open(void)
+{
+    const char *path = getenv("CH_EMMC_IMAGE");
+    struct stat st;
+    if (!path || !*path) {
+        return;
+    }
+    ch_emmc_fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (ch_emmc_fd < 0 || fstat(ch_emmc_fd, &st) < 0 ||
+        !S_ISREG(st.st_mode) || st.st_size < 512 || st.st_size % 512 ||
+        (uint64_t)st.st_size / 512 > UINT32_MAX) {
+        error_report("ch-emulator: invalid read-only eMMC image");
+        exit(EXIT_FAILURE);
+    }
+    ch_emmc_sectors = st.st_size / 512;
+}
+
+
+static void ch_ext_reset(void)
+{
+    memset(ch_ext_csd, 0, sizeof(ch_ext_csd));
+    ch_ext_csd[192] = 7; /* EXT_CSD revision 7 (MMC 5.0) */
+    ch_ext_csd[196] = 3; /* 26/52 MHz */
+    uint32_t sectors = ch_emmc_sectors ? ch_emmc_sectors : 0x800000;
+    unsigned i;
+    for (i = 0; i < 4; i++) {
+        ch_ext_csd[212 + i] = sectors >> (8 * i);
+    }
+    ch_emmc_block_count = 0;
+    ch_emmc_reliable_write = false;
+}
+
+static uint16_t ch_fcie_reg(uint8_t *regs, unsigned off)
+{
+    return regs[off] | ((uint16_t)regs[off + 1] << 8);
+}
+
+static bool ch_fcie_ext_dma(uint8_t *regs)
+{
+    uint64_t addr = ch_fcie_reg(regs, 0x22260c) |
+                    ((uint64_t)ch_fcie_reg(regs, 0x222610) << 16);
+    uint32_t len = ch_fcie_reg(regs, 0x222614) |
+                   ((uint32_t)ch_fcie_reg(regs, 0x222618) << 16);
+    if ((ch_fcie_reg(regs, 0x222620) & 0x1fff) != 1 ||
+        ch_fcie_reg(regs, 0x222624) != 512 || len != 512 ||
+        (regs[0x222608] & 0x0c)) {
+        return false;
+    }
+    /* MIU0 bus offsets only; never allow DMA into MMIO. */
+    if (addr > ch_miu0_size || len > ch_miu0_size - addr) {
+        return false;
+    }
+    if (address_space_write(&address_space_memory, 0x20000000ULL + addr,
+                            MEMTXATTRS_UNSPECIFIED, ch_ext_csd, len) != MEMTX_OK) {
+        return false;
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-fcie: EXT_CSD DMA addr=0x%08" PRIx64 " len=%u\n",
+                  addr, len);
+    return true;
+}
+
+/* Read-only, synchronous MIU0 transfer. No ADMA or write support. */
+static bool ch_fcie_read_dma(uint8_t *regs, uint8_t cmd, uint32_t lba)
+{
+    uint64_t addr = ch_fcie_reg(regs, 0x22260c) |
+                    ((uint64_t)ch_fcie_reg(regs, 0x222610) << 16);
+    uint32_t len = ch_fcie_reg(regs, 0x222614) |
+                   ((uint32_t)ch_fcie_reg(regs, 0x222618) << 16);
+    unsigned blocks = ch_fcie_reg(regs, 0x222620) & 0x1fff;
+    g_autofree uint8_t *data = NULL;
+    qemu_log_mask(LOG_UNIMP, "ch-fcie: read CMD%u LBA=%u blocks=%u DMA=0x%08" PRIx64 " len=%u\n",
+                  cmd, lba, blocks, addr, len);
+    if (ch_emmc_fd < 0 || !blocks || (cmd == 17 && blocks != 1) ||
+        (cmd == 18 && (ch_emmc_reliable_write ||
+                       (ch_emmc_block_count && blocks != ch_emmc_block_count))) ||
+        ch_fcie_reg(regs, 0x222624) != 512 || len != blocks * 512u ||
+        (regs[0x222608] & 0x0c) || addr > ch_miu0_size ||
+        len > ch_miu0_size - addr || lba >= ch_emmc_sectors ||
+        blocks > ch_emmc_sectors - lba || (ch_ext_csd[179] & 7)) {
+        return false;
+    }
+    data = g_malloc(len);
+    if (pread(ch_emmc_fd, data, len, (off_t)((uint64_t)lba * 512)) != len) {
+        return false;
+    }
+    return address_space_write(&address_space_memory, 0x20000000ULL + addr,
+                               MEMTXATTRS_UNSPECIFIED, data, len) == MEMTX_OK;
+}
+
+static void ch_fcie_response(uint8_t *regs, const uint8_t *bytes, unsigned n)
+{
+    unsigned i;
+    for (i = 0; i < 18; i++) {
+        regs[CH_FCIE_FIFO + (i / 2) * 4 + i % 2] = i < n ? bytes[i] : 0;
+    }
+}
+
+static void ch_fcie_r1(uint8_t *regs, uint8_t cmd)
+{
+    uint32_t status = ((uint32_t)ch_emmc_state << 9) | 0x100;
+    uint8_t rsp[] = { cmd, status >> 24, status >> 16, status >> 8, status, 0xff };
+    ch_fcie_response(regs, rsp, sizeof(rsp));
+}
 #define CH_FCIE_RST 0x2226fc
 #define CH_FCIE_STATUS 0x1e
 
@@ -230,6 +346,164 @@ static void ch_fcie_reset_value(uint8_t *regs)
         ((regs[CH_FCIE_RST] & 1) ? 0 : CH_FCIE_STATUS);
 }
 
+/* Limited command model and bounded EXT_CSD DMA. */
+static void ch_fcie_command(uint8_t *regs)
+{
+    uint8_t cmd = regs[CH_FCIE_FIFO] & 0x3f;
+    uint32_t arg = ((uint32_t)regs[CH_FCIE_FIFO + 1] << 24) |
+                   ((uint32_t)regs[CH_FCIE_FIFO + 4] << 16) |
+                   ((uint32_t)regs[CH_FCIE_FIFO + 5] << 8) |
+                   regs[CH_FCIE_FIFO + 8];
+    uint16_t ctrl = ch_fcie_reg(regs, CH_FCIE_CTRL);
+    regs[CH_FCIE_CTRL] &= ~0x40;
+    qemu_log_mask(LOG_UNIMP, "ch-fcie: job CMD%u ctrl=0x%04x mode=0x%04x state=%u\n",
+                  cmd, ctrl, ch_fcie_reg(regs, 0x22262c), ch_emmc_state);
+    if (!(ctrl & 4) || ((ctrl & 8) && cmd != 8 && cmd != 17 && cmd != 18)) {
+        qemu_log_mask(LOG_UNIMP, "ch-fcie: unsupported data job\n");
+        regs[CH_FCIE_SD_STATUS] |= 0x20;
+        regs[CH_FCIE_EVENT] |= 4;
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-fcie: CMD%u arg=0x%08" PRIx32 "\n", cmd, arg);
+    if ((regs[CH_FCIE_FIFO] & 0xc0) != 0x40) {
+        regs[CH_FCIE_SD_STATUS] |= 8;
+        regs[CH_FCIE_EVENT] |= 4;
+        return;
+    }
+    if (cmd == 0 && !(ctrl & 2)) {
+        ch_emmc_state = CH_IDLE;
+        ch_emmc_rca = 0;
+        ch_emmc_block_count = 0;
+        ch_emmc_reliable_write = false;
+    } else if (cmd == 1 && (ctrl & 2) && ch_emmc_state <= CH_READY) {
+        uint32_t ocr = arg & 0x40ff8080u;
+        if (ocr & 0x00ff8080u) {
+            ch_emmc_state = CH_READY;
+            ocr |= 0x80000000u;
+        }
+        regs[CH_FCIE_FIFO] = 0x3f;
+        regs[CH_FCIE_FIFO + 1] = ocr >> 24;
+        regs[CH_FCIE_FIFO + 4] = ocr >> 16;
+        regs[CH_FCIE_FIFO + 5] = ocr >> 8;
+        regs[CH_FCIE_FIFO + 8] = ocr;
+        regs[CH_FCIE_FIFO + 9] = 0xff;
+    } else if (cmd == 2 && (ctrl & 3) == 3 && ch_emmc_state == CH_READY) {
+        /* Synthetic MMC CID: manufacturer, OEM, product, revision, serial. */
+        static const uint8_t cid[17] = {
+            0x3f, 0x01, 0x00, 0x01, 'C', 'H', 'E', 'M', 'U', '0',
+            0x10, 0, 0, 0, 1, 0x91, 0xff
+        };
+        ch_emmc_state = CH_IDENT;
+        ch_fcie_response(regs, cid, sizeof(cid));
+    } else if (cmd == 3 && (ctrl & 2) && ch_emmc_state == CH_IDENT &&
+               (arg >> 16)) {
+        ch_emmc_rca = arg >> 16;
+        ch_emmc_state = CH_STBY;
+        ch_fcie_r1(regs, cmd);
+    } else if (cmd == 9 && (ctrl & 3) == 3 && ch_emmc_state == CH_STBY &&
+               (arg >> 16) == ch_emmc_rca) {
+        /* MMC CSD v1.2, spec v4, 512-byte blocks; capacity via EXT_CSD later. */
+        static const uint8_t csd[17] = {
+            0x3f, 0xd0, 0x0e, 0x00, 0x32, 0x5b, 0x59, 0x03,
+            0xff, 0xff, 0xff, 0x80, 0x0a, 0x40, 0, 0, 0xff
+        };
+        ch_fcie_response(regs, csd, sizeof(csd));
+    } else if (cmd == 7 && ch_emmc_state >= CH_STBY &&
+               ((arg >> 16) == ch_emmc_rca || arg == 0)) {
+        ch_emmc_state = arg ? CH_TRAN : CH_STBY;
+        if (ctrl & 2) {
+            ch_fcie_r1(regs, cmd);
+        }
+    } else if (cmd == 13 && (ctrl & 2) && ch_emmc_state >= CH_STBY &&
+               (arg >> 16) == ch_emmc_rca) {
+        ch_fcie_r1(regs, cmd);
+    } else if (cmd == 6 && (ctrl & 2) && ch_emmc_state == CH_TRAN) {
+        unsigned access = arg >> 24;
+        unsigned index = (arg >> 16) & 0xff;
+        uint8_t value = arg >> 8;
+        uint8_t old = ch_ext_csd[index];
+        uint8_t next = access == 1 ? old | value :
+                       access == 2 ? old & ~value : value;
+        /* Synthetic card: allow only modeled configuration values.
+         * Partition access remains user-area only until backing exists. */
+        bool allowed = (index == 162 && next <= 2 &&
+                        (old == 0 || old == next)) ||
+                       (index == 175 && next <= 1) ||
+                       (index == 179 && !(next & 0x87) &&
+                        ((next >> 3) & 7) <= 2) ||
+                       (index == 183 && next <= 2) ||
+                       (index == 185 && next <= 1) ||
+                       (index == 187 && next <= 15);
+        if (access >= 1 && access <= 3 && !(arg & 0xff) &&
+            allowed) {
+            ch_ext_csd[index] = next;
+            ch_fcie_r1(regs, cmd);
+            /* Synchronous R1b: card is already ready when command ends. */
+            regs[CH_FCIE_SD_STATUS] &= ~0x40;
+            regs[CH_FCIE_EVENT] |= 0x10;
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-fcie: EXT_CSD[%u] 0x%02x -> 0x%02x\n",
+                          index, old, next);
+        } else {
+            /* R1 SWITCH_ERROR, not a fabricated transport timeout. */
+            ch_fcie_r1(regs, cmd);
+            regs[CH_FCIE_FIFO + 8] |= 0x80;
+            regs[CH_FCIE_SD_STATUS] &= ~0x40;
+            regs[CH_FCIE_EVENT] |= 0x10;
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-fcie: rejected EXT_CSD[%u] access=%u value=0x%02x old=0x%02x next=0x%02x\n",
+                          index, access, value, old, next);
+        }
+    } else if (cmd == 8 && (ctrl & 0x1e) == 0x0e &&
+               ch_emmc_state == CH_TRAN && arg == 0) {
+        ch_fcie_r1(regs, cmd);
+        if (!(ctrl & 0x20) && !(regs[0x22262c] & 0x10) &&
+            ch_fcie_ext_dma(regs)) {
+            regs[CH_FCIE_EVENT] |= 1;
+        } else {
+            qemu_log_mask(LOG_UNIMP, "ch-fcie: unsupported EXT_CSD DMA setup\n");
+            regs[CH_FCIE_SD_STATUS] |= 0x20;
+            regs[CH_FCIE_EVENT] |= 4;
+        }
+    } else if ((cmd == 17 || cmd == 18) && (ctrl & 0x1e) == 0x0e &&
+               ch_emmc_state == CH_TRAN) {
+        ch_fcie_r1(regs, cmd);
+        if (!(ctrl & 0x20) && !(regs[0x22262c] & 0x10) &&
+            ch_fcie_read_dma(regs, cmd, arg)) {
+            regs[CH_FCIE_EVENT] |= 1;
+        } else {
+            qemu_log_mask(LOG_UNIMP, "ch-fcie: sector read rejected\n");
+            regs[CH_FCIE_SD_STATUS] |= 0x20;
+            regs[CH_FCIE_EVENT] |= 4;
+        }
+        ch_emmc_block_count = 0;
+        ch_emmc_reliable_write = false;
+    } else if (cmd == 23 && (ctrl & 2) && ch_emmc_state == CH_TRAN &&
+               (arg & 0xffffu) && !(arg & 0x7fff0000u)) {
+        ch_emmc_block_count = arg & 0xffffu;
+        ch_emmc_reliable_write = !!(arg & 0x80000000u);
+        qemu_log_mask(LOG_UNIMP, "ch-fcie: CMD23 blocks=%u reliable=%u\n",
+                      ch_emmc_block_count, ch_emmc_reliable_write);
+        ch_fcie_r1(regs, cmd);
+    } else if (cmd == 12 && (ctrl & 2) && ch_emmc_state == CH_TRAN) {
+        ch_emmc_block_count = 0;
+        ch_emmc_reliable_write = false;
+        ch_fcie_r1(regs, cmd);
+        regs[CH_FCIE_EVENT] |= 0x10;
+    } else if (cmd == 16 && (ctrl & 2) && ch_emmc_state == CH_TRAN && arg == 512) {
+        ch_fcie_r1(regs, cmd);
+    } else {
+        qemu_log_mask(LOG_UNIMP, "ch-fcie: unsupported CMD%u\n", cmd);
+        regs[CH_FCIE_SD_STATUS] |= 8;
+        regs[CH_FCIE_EVENT] |= 4;
+    }
+    regs[CH_FCIE_EVENT] |= 2;
+    qemu_log_mask(LOG_UNIMP, "ch-fcie: complete CMD%u events=0x%04x status=0x%04x width=%u timing=%u\n",
+                  cmd, ch_fcie_reg(regs, CH_FCIE_EVENT),
+                  ch_fcie_reg(regs, CH_FCIE_SD_STATUS),
+                  ch_ext_csd[183], ch_ext_csd[185]);
+}
+
 static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                               unsigned size)
 {
@@ -237,12 +511,19 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
 
     uint16_t old_event = regs[CH_FCIE_EVENT] |
                          ((uint16_t)regs[CH_FCIE_EVENT + 1] << 8);
+    uint8_t old_status = regs[CH_FCIE_SD_STATUS];
+    uint8_t old_status_hi = regs[CH_FCIE_SD_STATUS + 1];
     unsigned i;
 
     ch_riu_state_write(opaque, offset, value, size);
     /* Event bits are hardware-owned; guest writes only acknowledge them. */
     for (i = 0; i < size; i++) {
         hwaddr a = offset + i;
+        if (a == CH_FCIE_SD_STATUS) {
+            regs[a] = old_status & ~((value >> (8 * i)) & 0x3f);
+        } else if (a == CH_FCIE_SD_STATUS + 1) {
+            regs[a] = old_status_hi;
+        }
         if (a == CH_FCIE_EVENT || a == CH_FCIE_EVENT + 1) {
             regs[a] = (old_event >> (8 * (a - CH_FCIE_EVENT))) &
                       ~(value >> (8 * i));
@@ -259,9 +540,15 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         if (!(regs[CH_FCIE_RST] & 1)) {
             regs[CH_FCIE_EVENT] = regs[CH_FCIE_EVENT + 1] = 0;
             regs[CH_FCIE_INT_EN] = regs[CH_FCIE_INT_EN + 1] = 0;
+            regs[CH_FCIE_CTRL] = regs[CH_FCIE_CTRL + 1] = 0;
+            regs[CH_FCIE_SD_STATUS] = 0;
         }
         qemu_log_mask(LOG_UNIMP, "ch-fcie: reset=0x%02x\n",
                       regs[CH_FCIE_RST]);
+    }
+    if (offset <= CH_FCIE_CTRL && offset + size > CH_FCIE_CTRL &&
+        (regs[CH_FCIE_CTRL] & 0x40) && (regs[CH_FCIE_RST] & 1)) {
+        ch_fcie_command(regs);
     }
     if (offset <= CH_MIU_FIRE && offset + size > CH_MIU_FIRE) {
         if (regs[CH_MIU_FIRE] & 1) {
@@ -292,6 +579,9 @@ static void ch_m7322_reset(void *opaque)
     uint8_t *regs = opaque;
     ch_mstar_reset(opaque);
     regs[CH_FCIE_RST] = 1;
+    ch_emmc_state = CH_IDLE;
+    ch_emmc_rca = 0;
+    ch_ext_reset();
 }
 
 static void ch_mstar_devices(MachineState *ms, int regshift)
@@ -499,6 +789,7 @@ static void ch_xiu_init(MachineState *ms)
 /* SDK MIU0 bus base; size is a bring-up choice, not measured silicon. */
 static void ch_m7322_start(MachineState *ms)
 {
+    ch_emmc_open();
     ARMCPU *cpu = ch_cpu_ram_at(ms, 0x20000000ULL);
     DeviceState *gic = qdev_new(TYPE_ARM_GIC);
     SysBusDevice *bus = SYS_BUS_DEVICE(gic);
@@ -513,6 +804,7 @@ static void ch_m7322_start(MachineState *ms)
     sysbus_connect_irq(bus, 0, qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_IRQ));
     sysbus_connect_irq(bus, 1, qdev_get_gpio_in(DEVICE(cpu), ARM_CPU_FIQ));
     /* SDK TX/LSR spacing agrees with the original MBoot trace. */
+    ch_miu0_size = ms->ram_size;
     ch_mstar_devices(ms, 3);
     ch_xiu_init(ms);
     ch_timer_init(ms);

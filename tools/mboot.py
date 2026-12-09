@@ -44,6 +44,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('image', type=Path)
     p.add_argument('--m7322', action='store_true')
+    p.add_argument('--emmc', type=Path, help='raw eMMC user-area image, read-only')
     p.add_argument('--run', action='store_true')
     p.add_argument('--address', type=lambda s: int(s, 0))
     p.add_argument('--entry', type=lambda s: int(s, 0))
@@ -80,6 +81,7 @@ def main():
         p.error(str(exc))
     logs = ROOT / 'logs'
     logs.mkdir(exist_ok=True)
+    (logs / "mboot-limit.txt").write_text(str(a.log_mib))
     with tempfile.TemporaryDirectory(prefix='ch-mboot-') as tmp:
         raw = Path(tmp) / 'payload.bin'
         raw.write_bytes(data)
@@ -90,13 +92,20 @@ def main():
                '-D', str(logs / 'mboot-trace.log'), '-device',
                f'loader,file={raw},addr={a.address:#x},force-raw=on', '-device',
                f'loader,addr={a.entry:#x},cpu-num=0']
+        import os
+        env = os.environ.copy()
+        env.pop('CH_EMMC_IMAGE', None)
+        if a.emmc:
+            if not a.m7322 or not a.emmc.is_file() or a.emmc.stat().st_size < 512 or a.emmc.stat().st_size % 512:
+                p.error('--emmc requires M7322 and a sector-aligned regular image')
+            env['CH_EMMC_IMAGE'] = str(a.emmc.resolve())
         def limit_output():
             limit = a.log_mib * 1024 * 1024
             resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
 
         with (logs / 'mboot-uart.log').open('wb') as uart, (logs / 'mboot-stderr.log').open('wb') as err:
             try:
-                result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=uart, stderr=err, timeout=a.seconds, preexec_fn=limit_output)
+                result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=uart, stderr=err, timeout=a.seconds, preexec_fn=limit_output, env=env)
                 print(f'QEMU exit status: {result.returncode}')
                 if result.returncode == -25:
                     print('Output limit reached; inspect the first failure in the trace.')

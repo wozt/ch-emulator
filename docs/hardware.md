@@ -113,3 +113,29 @@ semantics and command execution are deferred. RIU/XIU writes are sampled
 by tuple (first four and powers of two); collisions can increase logging.
 The diagnostic warns when a log reaches its 16 MiB limit. Sampled logs
 are not complete access histories. Run `python3 -m tools.smoke_fcie_events`.
+
+### FCIE command engine (0015)
+
+Command FIFO words at RIU offsets 0x222680/84/88 carry the command
+byte followed by the four argument bytes in wire order. SD_CTRL bit 6
+starts a job; bit 2 enables command transmission. CMD0 and CMD1 are
+completed synchronously, with CMD_END latched until acknowledged. CMD1
+returns a synthetic OCR based on the requested voltage and sector mode.
+Unknown commands report response timeout and ERR_STS, not success.
+Data jobs are unsupported. SD_STATUS error bits 0–5 are W1C.
+No physical card identity, DMA, storage, IRQ delivery or timing fidelity
+is claimed. Controller reset does not reset the virtual card state.
+
+### FCIE identification (0016)
+
+CMD2/3/9/7/13/16 implement a minimal MMC identification state machine.
+CID and CSD are synthetic fixtures, not a dump of the physical card. The
+CSD is provisional; actual capacity must be supplied by EXT_CSD and a
+backing image later. Responses are packed into the sparse 16-bit FIFO
+using the SDK byte order. Controller reset does not reset card state;
+CMD0 and machine reset do. Only 512-byte block length is supported.
+No DMA, data jobs, busy timing, response CRC generation or IRQ delivery
+is implemented by this change. Unknown or invalid-state commands fail.
+
+### 0017: experimental EXT_CSD DMA
+CMD6 supports write-byte HS_TIMING and BUS_WIDTH values 0/1 only. CMD8 supports combined command/read DMA, one 512-byte block, MIU0-relative byte address, no ADMA or CIFD. The MIU selection and address interpretation remain hypotheses to validate against MBoot. EXT_CSD is synthetic (4 GiB advertised, no backing storage); reset of the machine resets it, controller reset does not. No original dump is accessed. Unsupported setups return an error rather than DMA_END.
