@@ -27,8 +27,20 @@ def install_overlay(source, overlay):
     board = overlay.read_bytes()
     if (dest.exists() and dest.read_bytes() != board
             and hashlib.sha256(dest.read_bytes()).hexdigest() not in {
+                "ab94eb1daf972e721091d84fbde8d7a9164c4b0a6dde3519c0e7056192ae53fd",
+                "f27b21f471cd7ae183f68dd14a03f1e06522dc501023d2e0b50d4d94972a629e",
+                "77060b2094e1b02f44ea8b015ead06956c3e5d270e75ddc667d86496cc899d2e",
+                "fdadd91a190cde325fa73962c20c72dca39e1017b9fd1f516a6c282b96b95b1b",
+                "4dcedce58c944538ce14c4d7edc6ac31c6f9fcce442d76403b7b11c832f316f7",
                 "97278b25807923c2b672424492e58ce6d4bb716136714f64ad213bafc2458758",
+                "d5e9ff985d4468aca7995458c7ad3c2cd456877d89f7aed7ea4354ef9602d09d",
+                "5080f5d58d9d12ac1ca02450908722431c3f58bb403d6ddf04dba4e9aa44625a",
                 "88958158cacf635c7fd98326a13e28e132826027e8af69c3558f60e3aee2d9a3",
+                "e6e841d0efca0952358999cbb81eced68035d478f7e45bf259397768be0e4f45",
+                "3079c70a48f1342f6749222f5abe9ab1bdca83c4386ec0d2404e3d37860bf353",
+                "4c5d0a32fa44377126cd27febd809e5bb62b9b06e30f70a2655055b4772f4260",
+                "a043fe033f55272e2c5ee264765a570009243b25e9efa64cb5e391c8bc032cff",
+                "0bd9e5b2b8439c6848ac707ddb0b47377a0ccf3508c4d3863f1ac1092edcff58",
             }):
         # This checkout is generated, but avoid silently replacing manual edits.
         raise RuntimeError(f'Conflicting board source: {dest}; inspect/remove before reinstall')

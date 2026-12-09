@@ -33,3 +33,83 @@ CPU for AArch32 TCG testing. Cortex-A53 reset-state modeling remains pending.
 Do not treat the synthetic PL011 as the MStar UART. `tools/trace32.py` logs
 QEMU guest errors and unimplemented operations, not a complete MMIO trace.
 No physical TV, disk device or network is attached.
+
+## 0003: RIU trace fixture
+
+The third machine `ch-emulator-riu` retains the synthetic Cortex-A15, RAM
+and PL011. It adds a candidate RIU aperture at 0x1f000000, size 4 MiB.
+Neither base nor size is verified for MSD6886. Reads return zero and writes
+are discarded; both are logged with offset, width and write value. This is
+not a register model, and polling loops may stall. No UART MStar, clock,
+interrupt controller or boot ROM behavior is claimed.
+
+Run `python3 -m tools.smoke_riu` for the synthetic integration test.
+For local raw ARM32 images, `tools/trace32.py --riu IMAGE --address ADDRESS`
+uses the synthetic RAM map and logs accesses in the experimental aperture.
+It does not parse MBoot containers or infer their entry point. Keep all
+firmware and traces private. Before a stock boot attempt, establish the
+physical DDR map, RIU base and stride, UART registers and MBoot entry from
+actual target evidence. Never publish raw firmware or device-specific logs.
+
+## 0004: Stateful RIU fixture
+
+`ch-emulator-riu-state` retains the synthetic map and adds zero-initialized
+byte storage with little-endian 8/16/32-bit accesses. Values persist within
+one QEMU process; reset/migration semantics and hardware side effects are
+not modeled. This is not a verified MStar register layout or UART.
+Run `python3 -m tools.smoke_riu_state` to verify write/readback.
+`tools/trace32.py --stateful IMAGE --address LOAD --entry ENTRY` separates
+raw image placement from ARM entry (both within synthetic RAM).
+No stock MBoot container parsing or real physical addresses are claimed.
+
+## 0005: Candidate MStar UART
+
+`ch-emulator-mstar` replaces PL011 with QEMU's 16550 serial model at
+candidate physical address 0x1f201300, register shift 2. Neither address
+nor stride is verified on this TV. RIU backing is reset to zero on system
+reset; UART registers are reset by the serial device. No interrupt routing,
+clock tree, pinmux or target-specific UART extensions are modeled.
+The CPU and DDR map remain synthetic. `python3 -m tools.smoke_mstar`
+checks divisor latch readback and polling transmission. Use `--mstar`
+with trace32.py for local raw images only, not stock MBoot containers.
+
+### XIU (0011)
+
+M7322 SDK MIU and AESDMA headers identify XIU at 0x1f600000.
+The original MBoot reads 16 bits at 0x1f603500 during Utopia MIU setup.
+Map a separate experimental 64 KiB little-endian register backing, reset
+to zero, with 8/16/32-bit accesses and ch-xiu traces. No alias to RIU,
+silicon reset values, register semantics or actual aperture size are claimed.
+Run `python3 -m tools.smoke_xiu` after building QEMU.
+
+### 0012: PIU timer
+
+M7322-only overlay at 0x1f006040–0x1f006057, 16-bit accesses,
+12 MHz from SDK eMMC_HW_TIMER_HZ (marked FIXME in SDK). Virtual clock,
+32-bit count, restart on enable rising edge, freeze on disable. Wrap at
+MAX+1, sticky HIT bit 0 and write-one-clear are provisional assumptions;
+no interrupt or atomic split-register latch yet. Timer reads are sampled
+(first 32 then powers of two), not general RIU/XIU compression.
+Run `python3 -m tools.smoke_timer` after rebuilding. FCIE clock warning
+is left unchanged because the SDK reset-pre routine returns success.
+
+### 0013 FCIE v5 reset
+
+M7322 eMMC common `eMMC_reg_v5.h` defines RESET index 0x3f,
+active-low bit 0 and status mask 0x001e (not SDIO's 0x000a).
+At physical 0x1f2226fc the model starts released, immediately asserts
+status on reset and clears it on release. Status bits are read-only.
+Timing and initial value are provisional; no card commands or DMA yet.
+Repeated identical RIU/XIU reads are sampled by address, width and value;
+writes remain logged. `python3 -m tools.diagnose` summarizes local logs.
+
+### 0014 FCIE events
+
+FCIE0 index 0 is W1C: guest writes acknowledge existing event bits,
+including the 0x37 mask used by eMMC_FCIE_ClearEvents. Index 1 retains
+interrupt enables, but no IRQ delivery or hardware event producer exists
+yet. Reset clears both registers in this provisional model. SD_STATUS
+semantics and command execution are deferred. RIU/XIU writes are sampled
+by tuple (first four and powers of two); collisions can increase logging.
+The diagnostic warns when a log reaches its 16 MiB limit. Sampled logs
+are not complete access histories. Run `python3 -m tools.smoke_fcie_events`.
