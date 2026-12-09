@@ -45,6 +45,24 @@ class ScaffoldTests(unittest.TestCase):
             install_overlay(self.root, self.overlay)
         self.assertEqual(dest.read_text(), 'manual work')
 
+    def test_missing_module_is_rejected(self):
+        (self.overlay / 'ch_timer.c').unlink()
+        with self.assertRaises(RuntimeError):
+            install_overlay(self.root, self.overlay)
+        self.assertFalse((self.arm / 'ch_emulator.c').exists())
+
+    def test_late_conflict_does_not_install_partial_overlay(self):
+        dest = self.arm / 'ch_xiu.c'
+        dest.write_text('manual work')
+        before = self.meson.read_text()
+
+        with self.assertRaises(RuntimeError):
+            install_overlay(self.root, self.overlay)
+
+        self.assertEqual(dest.read_text(), 'manual work')
+        self.assertEqual(self.meson.read_text(), before)
+        self.assertFalse((self.arm / 'ch_emulator.c').exists())
+
     def test_payload(self):
         data = payload()
         words = struct.unpack('<' + 'I' * (len(data) // 4), data)

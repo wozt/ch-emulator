@@ -91,20 +91,54 @@ def install_overlay(source, overlay_dir):
         "57883139b52dc31b478f776eb916437fa72d441d4fa6a88e18937e6df7837e8b",
     }
     names = set(BOARD_SOURCES) | {'ch_emulator.h'}
-    for path in sorted(overlay_dir.iterdir()):
-        if path.name not in names:
-            raise RuntimeError(f'Unexpected overlay file: {path.name}')
-        dest = source / 'hw/arm' / path.name
-        board = path.read_bytes()
-        if (dest.exists() and dest.read_bytes() != board
-                and hashlib.sha256(dest.read_bytes()).hexdigest() not in allowed):
-            # This checkout is generated, but avoid silently replacing manual edits.
-            raise RuntimeError(f'Conflicting board source: {dest}; inspect/remove before reinstall')
-        dest.write_bytes(board)
+    paths = sorted(overlay_dir.iterdir())
+    actual = {path.name for path in paths}
+
+    missing = names - actual
+    unexpected = actual - names
+
+    if missing:
+        raise RuntimeError(
+            'Missing overlay files: ' + ', '.join(sorted(missing))
+        )
+    if unexpected:
+        raise RuntimeError(
+            'Unexpected overlay files: ' + ', '.join(sorted(unexpected))
+        )
+
     if 'ch_emulator.c' in original.replace(LINE, '').replace(LEGACY_LINE, ''):
         raise RuntimeError('Conflicting board Meson entry')
+
+    pending = []
+
+    for path in paths:
+        if not path.is_file() or path.is_symlink():
+            raise RuntimeError(f'Invalid overlay file: {path}')
+
+        dest = source / 'hw/arm' / path.name
+        board = path.read_bytes()
+
+        if dest.exists():
+            current = dest.read_bytes()
+            if current == board:
+                continue
+            if hashlib.sha256(current).hexdigest() not in allowed:
+                raise RuntimeError(
+                    f'Conflicting board source: {dest}'
+                )
+
+        pending.append((dest, board))
+
+    # Complete validation before writing any file.
+    for dest, board in pending:
+        dest.write_bytes(board)
+
     if LINE not in original:
-        meson.write_text(original.replace(LEGACY_LINE, '').replace(ANCHOR, LINE + ANCHOR))
+        meson.write_text(
+            original.replace(LEGACY_LINE, '').replace(
+                ANCHOR, LINE + ANCHOR
+            )
+        )
 
 
 def main():
