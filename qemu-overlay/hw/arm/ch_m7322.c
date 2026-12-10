@@ -302,6 +302,18 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
     if (offset == 0x1ce0 && size == 2) {
         value |= 0xf000;
     }
+    /* TSP0 DMA done flag at 0x1F202BE8 (TSP_CTRL, NON_PM reg 0x15F4):
+     * OP-TEE programs TSP_DMA_RADDR/RNUM then writes a start command and
+     * polls TSP_CTRL waiting for bit3 (0x8) - the hardware "transfer
+     * complete" flag. Model instant completion so the poll exits; the
+     * fetched payload feeds the secure engine and is not consumed by the
+     * normal world. */
+    if (offset <= 0x202be9 && offset + size > 0x202be8) {
+        int bit = 3 - 8 * (int)(offset - 0x202be8);
+        if (bit >= 0 && bit < 64) {
+            value |= 1ULL << bit;
+        }
+    }
     /* STR flag at 0x1F0072C8 (ns_uboot_is_str reads a u16 there and checks
      * the high byte for 0x55/0x66). Our machine only ever cold-boots:
      * report no suspend-resume request or the loader takes the STR path

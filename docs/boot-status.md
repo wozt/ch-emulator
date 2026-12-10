@@ -118,6 +118,28 @@ Notes:
   `VBAR+0x600 = 0x5e80be00` (`msr daifclr` → `esr_el3` EC check for
   SMC64=0x13 / SMC32=0x17).
 
+## NEXT MILESTONE — OP-TEE (BL32) init, TSP DMA done flag (fixed)
+
+With `SMP=4` + `SEED_TEE`, BL31 reaches `BL3-1: Initializing BL3-2` and
+OP-TEE (BL32, AArch32 at `0x5e9xxxxx`) starts up (`[Ramlog] ramlog_init`).
+It then stalled polling a TSP0 DMA status register:
+
+- Register `0x1F202BE8` = `TSP_CTRL` (NON_PM reg `0x15F4`), with
+  `TSP_DMA_RADDR0/1` (`0x15F0/F1`) and `TSP_DMA_RNUM0/1` (`0x15F2/F3`).
+- OP-TEE writes RADDR/RNUM once, issues `TSP_CTRL` commands, then polls
+  `TSP_CTRL` waiting for **bit3 (0x8)** = "transfer complete" (verified by
+  disassembling the loop at `0x5e9dbba8`: `ldrh`/`lsls #28`/`bpl`).
+- Our stateful RIU echoed the written command back, so bit3 stayed 0 and
+  the poll looped forever.
+
+Fix: `ch_m7322_riu_read` now sets bit3 on `TSP_CTRL` reads to model
+instant DMA completion (same pattern as the existing eFuse/STR busy-flag
+handling). OP-TEE then runs many TSP DMA + crypto-engine (SHA/AES at
+`0x247xxx`) operations — real secure-storage/RPMB work that is simply
+slow under TCG. CPU PC keeps moving (`0x5e90c440`/`0x5e9dbbfc`, varying
+SP), i.e. forward progress, not a hang. Longer `timeout` is needed for
+full OP-TEE init; U-Boot/Linux handoff is the next thing to reach.
+
 ## TEE seed injection (important)
 
 `CH_EFUSE_SEED_TEE` makes QEMU inject the wrapped TEE seed when the guest
