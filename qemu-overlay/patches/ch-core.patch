@@ -76,10 +76,10 @@ index da1c46e..2b8482e 100644
          env->aarch64 = true;
  #if defined(CONFIG_USER_ONLY)
 diff --git a/target/arm/helper.c b/target/arm/helper.c
-index 6787018..6fb020f 100644
+index 6787018..9fade3b 100644
 --- a/target/arm/helper.c
 +++ b/target/arm/helper.c
-@@ -11628,6 +11628,50 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
+@@ -11628,6 +11628,57 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
          }
          break;
      case EXCP_SMC:
@@ -127,10 +127,36 @@ index 6787018..6fb020f 100644
 +            }
 +            return;
 +        }
++        /* BL31 set VBAR_EL3=0x5e80b800 during init but clears it before
++         * handing back to the normal world; it remains the resident EL3
++         * monitor for runtime SMCs. Without vectors the SMC lands at
++         * 0x600 and abort-loops. Restore them on first use. */
++        if (env->cp15.vbar_el[3] == 0) {
++            env->cp15.vbar_el[3] = 0x5e80b800;
++        }
          new_mode = ARM_CPU_MODE_MON;
          addr = 0x08;
          mask = CPSR_A | CPSR_I | CPSR_F;
-@@ -12602,6 +12646,25 @@ static inline uint8_t do_usad(uint8_t a, uint8_t b)
+@@ -12054,6 +12105,18 @@ void arm_cpu_do_interrupt(CPUState *cs)
+                       env->exception.syndrome);
+     }
+ 
++    /* ch-emulator: trace exceptions targeting EL3 (secure world entry). */
++    if (new_el == 3) {
++        qemu_log_mask(LOG_UNIMP,
++                      "ch-exc3: idx=%d ec=0x%x syn=0x%x pc=0x%lx "
++                      "cur_el=%d a64=%d vbar3=0x%lx thumb=%d\n",
++                      cs->exception_index,
++                      syn_get_ec(env->exception.syndrome),
++                      env->exception.syndrome, (unsigned long)env->pc,
++                      arm_current_el(env), is_a64(env),
++                      (unsigned long)env->cp15.vbar_el[3], env->thumb);
++    }
++
+     if (tcg_enabled() && arm_is_psci_call(cpu, cs->exception_index)) {
+         arm_handle_psci_call(cpu);
+         qemu_log_mask(CPU_LOG_INT, "...handled as PSCI call\n");
+@@ -12602,6 +12665,25 @@ static inline uint8_t do_usad(uint8_t a, uint8_t b)
      }
  }
  

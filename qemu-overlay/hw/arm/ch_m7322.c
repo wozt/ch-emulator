@@ -559,7 +559,7 @@ static void ch_m7322_init(MachineClass *mc)
      * EL1/EL2/EL3 sysregs (context save/restore for PSCI cpu_on) exist.
      * sboot.bin is ARMv7 code, so force the AArch32 reset state that the
      * real bootrom also uses before switching to AArch64 EL3. */
-    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a53");
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a55");
     arm_cpu_force_aarch32_reset = true;
     mc->desc = "CHiQ M7322 MBoot bring-up (partial hardware)";
     mc->init = ch_m7322_start;
