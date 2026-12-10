@@ -67,10 +67,10 @@ All four cores reach AArch64 EL3 inside armfw (BL31):
   real handler — this unblocked the send_magic handshake
   (`[0x20103968]` 0→2).
 
-## CURRENT BLOCKER — runtime SMC exception loop on CPU0
+## RESOLVED — runtime SMC exception loop on CPU0 (BL31 now boots)
 
 After the RPMB `*` the guest issues further `smc`s (secure handshake /
-second handoff with `r1=0x5e801000`, `r0=bootp`). CPU0 ends at EL3h
+second handoff with `r1=0x5e801000`, `r0=bootp`). CPU0 ended at EL3h
 `PC=0x200` in an infinite instruction-abort loop:
 
 ```
@@ -79,22 +79,44 @@ ch-exc3: idx=3  ec=0x21 syn=0x86000010 pc=0x600 cur_el=3 a64=1 vbar3=0x0 <- vect
 ch-exc3: idx=3  ec=0x21 syn=0x86000010 pc=0x200 cur_el=3 a64=1 vbar3=0x0 <- abort loop forever
 ```
 
-Root cause identified: exceptions **targeting EL3 always dispatch through
-`arm_cpu_do_interrupt_aarch64`** (`arm_el_is_aa64(env,3)` is unconditionally
-true), but the BL31-handoff jump and the `VBAR_EL3=0x5e80b800` restore were
-added in `arm_cpu_do_interrupt_aarch32` — the wrong function. So
-`vbar_el[3]` stays 0, the SMC vectors to `0x600`, the fetch aborts, and the
-abort vectors to `0x200` forever.
+Root cause identified and **fixed**: exceptions **targeting EL3 always
+dispatch through `arm_cpu_do_interrupt_aarch64`** (`arm_el_is_aa64(env,3)`
+is unconditionally true), but the BL31-handoff jump and the
+`VBAR_EL3=0x5e80b800` restore had been added in
+`arm_cpu_do_interrupt_aarch32` — the wrong function (dead code for EL3).
+So `vbar_el[3]` stayed 0, the SMC vectored to `0x600`, the fetch aborted,
+and the abort vectored to `0x200` forever.
 
-BL31's real vector table is at `0x5e80b800` (it writes
-`msr vbar_el3` at `0x5e801034` during init); its SMC dispatcher sits at
-`VBAR+0x600 = 0x5e80be00` (`msr daifclr` → `esr_el3` EC check for
-SMC64=0x13 / SMC32=0x17). Next step: port the handoff jump + VBAR restore
-into the aarch64 interrupt path (or set `vbar_el[3]` once at handoff time
-and keep it sticky), then re-run with `SEED_TEE`.
+Fix applied: the handoff jump + VBAR restore were ported into
+`arm_cpu_do_interrupt_aarch64` (the `EXCP_SMC`/`new_el==3` branch), and the
+dead additions removed from the aarch32 path. `vendor/qemu/target/arm/
+helper.c` is generated from `qemu-overlay/patches/ch-core.patch`, which was
+regenerated to carry the change.
 
-Secondary cores remain parked in `Bootram_SecondaryCore` at that point —
-they are released only after CPU0's secure handshake completes.
+Result — BL31 (BL3-1) now boots for the first time:
+
+```
+ch-smc64: emulated BL31 jump pc=0x0 r0=0x20103658 r1=0x5e801000 r2=0x201039cc ...
+NOTICE:  BL3-1: v1.1(debug):2630c7851
+INFO:    warmboot return address : 5e801c00
+INFO:    BL3-1: Initializing runtime services
+NOTICE:  From args : boot_mbx = 2010396c
+INFO:    [Booting] mstar_send_magic_ATF 460
+INFO:    BL3-1: Initializing BL3-2
+[Ramlog] ramlog_init init success
+```
+
+Notes:
+- `mstar_send_magic_ATF` reports `Can't Booting CPU 0 Skip` under
+  `SMP=1` (no secondaries to release) but succeeds with `SMP=4`, which is
+  required for BL31 to bring up the cluster and hand off to BL32.
+- Secondary cores remain parked in `Bootram_SecondaryCore` until BL31's
+  magic handshake releases them; with `SMP=4` they are released and
+  `BL3-1: Initializing BL3-2` (OP-TEE) is reached.
+- BL31's real vector table is at `0x5e80b800` (it writes `msr vbar_el3`
+  at `0x5e801034` during init); its SMC dispatcher sits at
+  `VBAR+0x600 = 0x5e80be00` (`msr daifclr` → `esr_el3` EC check for
+  SMC64=0x13 / SMC32=0x17).
 
 ## TEE seed injection (important)
 

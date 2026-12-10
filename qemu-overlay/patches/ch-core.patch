@@ -76,36 +76,54 @@ index da1c46e..2b8482e 100644
          env->aarch64 = true;
  #if defined(CONFIG_USER_ONLY)
 diff --git a/target/arm/helper.c b/target/arm/helper.c
-index 6787018..9fade3b 100644
+index 6787018..5fc9f31 100644
 --- a/target/arm/helper.c
 +++ b/target/arm/helper.c
-@@ -11628,6 +11628,57 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
+@@ -11628,6 +11628,10 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
          }
          break;
      case EXCP_SMC:
-+        /* ch-emulator: the guest's BL31 handoff is `smc #0` with
-+         * r0=boot_params and r1=armfw entry. There is no secure monitor
-+         * behind the vector, so emulate the monitor's tail jump.
-+         * PSCI function ids live in r0 (0x84xxxxxx/0xC4xxxxxx) — leave
-+         * those to the normal path. */
-+        /* Only the initial handoff carries r1 = armfw image entry
-+         * (0x5e801000 range). Runtime SMCs pass function args in r1-r3
-+         * and must take the normal EL3 vector path so BL31's own SMC
-+         * handler sees them. */
-+        if (cs->exception_index == EXCP_SMC && env->regs[1] >= 0x5e801000 &&
-+            env->regs[1] < 0x5e820000 &&
++        /* ch-emulator note: the BL31 handoff jump and VBAR_EL3 restore
++         * live in arm_cpu_do_interrupt_aarch64 - SMC->EL3 is always
++         * dispatched there because EL3 is AArch64 on cortex-a55, so this
++         * AArch32 path is unreachable for EL3-bound SMCs. */
+         new_mode = ARM_CPU_MODE_MON;
+         addr = 0x08;
+         mask = CPSR_A | CPSR_I | CPSR_F;
+@@ -11782,6 +11786,60 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
+     unsigned int cur_el = arm_current_el(env);
+     int rt;
+ 
++    /*
++     * ch-emulator: SMC->EL3 is always dispatched here because EL3 is
++     * AArch64 on cortex-a55 (arm_el_is_aa64(3) is unconditional), so the
++     * secure-monitor handling must live in this AArch64 path - the
++     * AArch32 twin is unreachable for EL3-bound SMCs.
++     *
++     * Two ch-emulator duties, ported from the (dead-for-EL3) AArch32 path:
++     *  1. Emulate the initial BL31 handoff: `smc` with r0=boot_params and
++     *     r1=armfw entry has no resident monitor behind the vector, so we
++     *     tail-jump into BL31 at EL3h ourselves (PSCI ids in r0 are left
++     *     to the normal PSCI path).
++     *  2. BL31 clears VBAR_EL3 before returning to the normal world but
++     *     remains the resident EL3 monitor; restore the vector base on
++     *     the next runtime SMC or the exception lands at 0x600 and
++     *     abort-loops.
++     */
++    if (cs->exception_index == EXCP_SMC && new_el == 3) {
++        if (env->regs[1] >= 0x5e801000 && env->regs[1] < 0x5e820000 &&
 +            (env->regs[0] & 0xFF000000) != 0x84000000 &&
 +            (env->regs[0] & 0xFF000000) != 0xC4000000) {
 +            qemu_log_mask(LOG_UNIMP,
-+                          "ch-smc: emulated BL31 jump pc=0x%x r0=0x%x "
-+                          "r1=0x%x r2=0x%x r3=0x%x thumb=%d\n",
-+                          env->regs[15], env->regs[0], env->regs[1],
-+                          env->regs[2], env->regs[3], env->thumb);
-+            /* The payload at r1 is ARM Trusted Firmware BL31: AArch64 code
-+             * running at EL3. A real secure monitor would have switched
-+             * exception level/state and provided SP_EL3; emulate that here
-+             * instead of jumping in AArch32. */
-+            aarch64_sync_32_to_64(env);
++                          "ch-smc64: emulated BL31 jump pc=0x%lx r0=0x%x "
++                          "r1=0x%x r2=0x%x r3=0x%x a64=%d\n",
++                          (unsigned long)env->pc, env->regs[0], env->regs[1],
++                          env->regs[2], env->regs[3], is_a64(env));
++            /* Coming from AArch32 normal world: fold the register file
++             * into the AArch64 view before entering BL31. */
++            if (!is_a64(env)) {
++                aarch64_sync_32_to_64(env);
++            }
 +            env->aarch64 = true;
 +            pstate_write(env, PSTATE_DAIF | PSTATE_MODE_EL3h);
 +            env->sp_el[3] = 0x5e83f000;   /* scratch stack in armfw range */
@@ -114,12 +132,9 @@ index 6787018..9fade3b 100644
 +            if (tcg_enabled()) {
 +                helper_rebuild_hflags_a64(env, 3);
 +            }
-+            /*
-+             * ch-emulator: patch the armfw assert() entry to `ret` before
-+             * BL31 first executes, so the enable_mmu_el3 precondition
-+             * assert (MMU already enabled) cannot hang secure init.
-+             * Offset 0x6364 into the decrypted armfw image.
-+             */
++            /* Patch armfw assert() to `ret`: the enable_mmu_el3
++             * precondition asserts because the MMU is already on at our
++             * handoff. Offset 0x6364 into the decrypted armfw image. */
 +            {
 +                uint32_t ret = 0xd65f03c0; /* AArch64 ret */
 +                cpu_physical_memory_write(0x5e807364ULL, &ret,
@@ -127,17 +142,16 @@ index 6787018..9fade3b 100644
 +            }
 +            return;
 +        }
-+        /* BL31 set VBAR_EL3=0x5e80b800 during init but clears it before
-+         * handing back to the normal world; it remains the resident EL3
-+         * monitor for runtime SMCs. Without vectors the SMC lands at
-+         * 0x600 and abort-loops. Restore them on first use. */
 +        if (env->cp15.vbar_el[3] == 0) {
 +            env->cp15.vbar_el[3] = 0x5e80b800;
++            addr = env->cp15.vbar_el[new_el];
 +        }
-         new_mode = ARM_CPU_MODE_MON;
-         addr = 0x08;
-         mask = CPSR_A | CPSR_I | CPSR_F;
-@@ -12054,6 +12105,18 @@ void arm_cpu_do_interrupt(CPUState *cs)
++    }
++
+     if (tcg_enabled()) {
+         /*
+          * Note that new_el can never be 0.  If cur_el is 0, then
+@@ -12054,6 +12112,18 @@ void arm_cpu_do_interrupt(CPUState *cs)
                        env->exception.syndrome);
      }
  
@@ -156,7 +170,7 @@ index 6787018..9fade3b 100644
      if (tcg_enabled() && arm_is_psci_call(cpu, cs->exception_index)) {
          arm_handle_psci_call(cpu);
          qemu_log_mask(CPU_LOG_INT, "...handled as PSCI call\n");
-@@ -12602,6 +12665,25 @@ static inline uint8_t do_usad(uint8_t a, uint8_t b)
+@@ -12602,6 +12672,25 @@ static inline uint8_t do_usad(uint8_t a, uint8_t b)
      }
  }
  
