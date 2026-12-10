@@ -19,6 +19,9 @@
 #   SRAM_SIZE       experimental SRAM size  (default: 131072 = 128 KiB)
 #   UART_LOG        serial output file      (default: live on stdio;
 #                   set to a path to log to file instead)
+#   UART_TIMESTAMP  1 timestamps UART_LOG lines as host-relative boot time
+#                   (default: 1 when UART_LOG is used; 0 keeps raw output)
+#   UART_COLOR      auto/1/0 colors terminal output in timestamp mode
 #   SERIAL          full -serial spec       (overrides UART_LOG/stdin)
 #   TRACE_LOG       QEMU -D log file        (default: logs/sboot-trace.log)
 #   CH_TRACE_REGS   set to any value        (default: unset = concise logs.
@@ -55,14 +58,36 @@ TRACE_LOG=${TRACE_LOG:-$ROOT/logs/sboot-trace.log}
 DISPLAY_BACKEND=${DISPLAY_BACKEND:-none}
 
 mkdir -p "$(dirname "$TRACE_LOG")"
+uart_logger_pid=
+uart_sock=
+UART_TIMESTAMP=${UART_TIMESTAMP:-1}
 if [ -z "$SERIAL" ]; then
     if [ -n "$UART_LOG" ]; then
         : > "$UART_LOG"
-        SERIAL="file:$UART_LOG"
+        if [ "$UART_TIMESTAMP" != "0" ]; then
+            uart_sock=${UART_SOCK:-/tmp/ch-emulator-uart.sock}
+            rm -f "$uart_sock"
+            SERIAL="unix:$uart_sock,server,nowait"
+            python3 "$ROOT/tools/uart_timestamp.py" "$uart_sock" "$UART_LOG" &
+            uart_logger_pid=$!
+        else
+            SERIAL="file:$UART_LOG"
+        fi
     else
         SERIAL=stdio
     fi
 fi
+cleanup_uart_logger()
+{
+    if [ -n "$uart_logger_pid" ]; then
+        kill "$uart_logger_pid" 2>/dev/null || true
+        wait "$uart_logger_pid" 2>/dev/null || true
+    fi
+    if [ -n "$uart_sock" ]; then
+        rm -f "$uart_sock"
+    fi
+}
+trap cleanup_uart_logger EXIT INT TERM
 
 export CH_SRAM_SIZE=$SRAM_SIZE
 export CH_AES_EXPERIMENTAL=1
@@ -92,4 +117,4 @@ while [ "$i" -lt "$SMP" ]; do
     i=$((i + 1))
 done
 # shellcheck disable=SC2086
-exec "$QEMU" $args "$@"
+"$QEMU" $args "$@"
