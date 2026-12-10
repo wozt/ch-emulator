@@ -555,6 +555,12 @@ static void ch_m7322_start(MachineState *ms)
 static void ch_m7322_init(MachineClass *mc)
 {
     ch_mstar_init(mc);
+    /* The M7322 is a Cortex-A55 cluster: use a real AArch64 core so all
+     * EL1/EL2/EL3 sysregs (context save/restore for PSCI cpu_on) exist.
+     * sboot.bin is ARMv7 code, so force the AArch32 reset state that the
+     * real bootrom also uses before switching to AArch64 EL3. */
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a53");
+    arm_cpu_force_aarch32_reset = true;
     mc->desc = "CHiQ M7322 MBoot bring-up (partial hardware)";
     mc->init = ch_m7322_start;
     mc->reset = ch_m7322_machine_reset;

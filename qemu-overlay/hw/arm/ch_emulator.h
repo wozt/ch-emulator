@@ -118,6 +118,9 @@ extern uint8_t ch_rpmb_auto_key[32];
 extern bool ch_rpmb_auto_key_valid;
 
 /* Machine helpers (ch_emulator.c). */
+/* Defined in target/arm/cpu.c: force AArch32 reset state on AArch64
+ * cores (ch-emulator machines boot ARMv7 sboot payloads). */
+extern bool arm_cpu_force_aarch32_reset;
 ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base, int64_t mpidr);
 void ch_cpu_ram_init(MachineState *ms);
 void ch_emulator_init(MachineState *ms);

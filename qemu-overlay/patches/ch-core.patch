@@ -46,6 +46,35 @@ index 85f6834..d625881 100644
          return false;
      }
  
+diff --git a/target/arm/cpu.c b/target/arm/cpu.c
+index da1c46e..2b8482e 100644
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -232,6 +232,10 @@ static void cp_reg_check_reset(gpointer key, gpointer value,  gpointer opaque)
+     assert(oldvalue == newvalue);
+ }
+ 
++/* ch-emulator: when true, AArch64-capable cores reset into AArch32
++ * (see arm_cpu_reset_hold). Set by machines whose bootrom is ARMv7. */
++bool arm_cpu_force_aarch32_reset;
++
+ static void arm_cpu_reset_hold(Object *obj, ResetType type)
+ {
+     CPUState *cs = CPU(obj);
+@@ -259,7 +263,12 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
+         env->iwmmxt.cregs[ARM_IWMMXT_wCID] = 0x69051000 | 'Q';
+     }
+ 
+-    if (arm_feature(env, ARM_FEATURE_AARCH64)) {
++    /* ch-emulator: machines whose bootrom starts in AArch32 (the M7322
++     * sboot payload is ARMv7 code) can request an AArch32 reset state
++     * even on AArch64-capable cores, matching the real Cortex-A55 which
++     * also boots AArch32 before switching to AArch64 EL3. */
++    if (arm_feature(env, ARM_FEATURE_AARCH64) &&
++        !arm_cpu_force_aarch32_reset) {
+         /* 64 bit CPUs always start in 64 bit mode */
+         env->aarch64 = true;
+ #if defined(CONFIG_USER_ONLY)
 diff --git a/target/arm/helper.c b/target/arm/helper.c
 index 6787018..6fb020f 100644
 --- a/target/arm/helper.c
@@ -141,7 +170,7 @@ index 58919b6..3035c37 100644
  DEF_HELPER_2(get_r13_banked, i32, env, i32)
  DEF_HELPER_3(set_r13_banked, void, env, i32, i32)
 diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
-index 422445a..60ae4f3 100644
+index 422445a..51e418c 100644
 --- a/target/arm/tcg/translate-a64.c
 +++ b/target/arm/tcg/translate-a64.c
 @@ -2303,6 +2303,80 @@ static void handle_sys(DisasContext *s, bool isread,
@@ -212,10 +241,10 @@ index 422445a..60ae4f3 100644
 +            }
 +            return;
 +        }
-+        /* ch-emulator: MDCR_EL3 (S3_0_C1_C3_1) — monitor debug enable.
++        /* ch-emulator: MDCR_EL3 (S3_6_C1_C3_1) — monitor debug enable.
 +         * armfw clears it on every secondary entry; the AArch32-only CPU
 +         * model has no debug architecture, so model it as present+clear. */
-+        if (op0 == 3 && op1 == 0 && crn == 1 && crm == 3 && op2 == 1) {
++        if (op0 == 3 && op1 == 6 && crn == 1 && crm == 3 && op2 == 1) {
 +            if (isread) {
 +                tcg_rt = cpu_reg(s, rt);
 +                tcg_gen_movi_i64(tcg_rt, 0);
