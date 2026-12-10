@@ -64,7 +64,8 @@ def main():
 
     total = sum(end - start for start, end in LINUX_RAM)
     print(f"Confirmed Linux RAM: {total // MIB} MiB")
-    print("Physical bank capacities: experimental")
+    print("Physical bank capacities: 2 GiB total (1 GiB per MIU, "
+          "TV-measured; see docs/hardware-verified.md)")
     print("CH-EMU 0035 MEMORY LAYOUT OK")
 
 

@@ -10,12 +10,14 @@ class MemoryLayoutTests(unittest.TestCase):
             626 * MIB
         )
 
-    def test_candidate_layout(self):
+    def test_verified_layout(self):
+        # Measured on the TV: 2 GiB total, 1 GiB per MIU bank
+        # (docs/hardware-verified.md).
         self.assertEqual(
-            validate(1024, 512),
+            validate(1024, 1024),
             [
                 (0x20000000, 0x60000000),
-                (0xA0000000, 0xC0000000),
+                (0xA0000000, 0xE0000000),
             ]
         )
 

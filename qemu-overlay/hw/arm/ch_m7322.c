@@ -508,12 +508,15 @@ static void ch_m7322_start(MachineState *ms)
         timer_mod(ch_m7322_kick_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_HOST) + 50 * 1000 * 1000);
     }
-    /* MIU1 at 0xA0000000 (MSTAR_MIU1_BUS_BASE): second DRAM channel used
-     * by SBoot for keybank/scratch buffers. Provisioned as separate RAM;
-     * exact size/channel split is unverified. */
+    /* MIU1 at 0xA0000000 (MSTAR_MIU1_BUS_BASE): second DRAM bank used
+     * by SBoot for keybank/scratch buffers. The TV has 2 GiB total
+     * (DRAM Channel 0 = 2048MB) split across both MIU blocks; the
+     * KERNEL_PROTECT DRAM_SIZE1=0x40000000 boot arg indicates a 1 GiB
+     * bank per MIU, so MIU1 is provisioned at 1 GiB to match the
+     * measured total. See docs/hardware-verified.md. */
     MemoryRegion *miu1 = g_new0(MemoryRegion, 1);
     memory_region_init_ram_nomigrate(miu1, OBJECT(ms), "ch-miu1",
-                                     256 * 1024 * 1024, &error_fatal);
+                                     1024 * 1024 * 1024, &error_fatal);
     memory_region_add_subregion(get_system_memory(), 0xA0000000ULL, miu1);
     /* Park stub for secondary cores: `b .` (0xEAFFFFFE). They are
      * pointed here by the loader and released by the BL31 magic write. */
