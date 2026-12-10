@@ -87,12 +87,16 @@ EXPECTED_DIFF = {
                    'EXC_ELR.',
 }
 
+SMP_PROBE_S = ROOT / 'tests' / 'smp_probe.S'
+
 MACHINES = {
     'virt': {
         'args': ['-M', 'virt,secure=on,gic-version=2', '-cpu', 'cortex-a55',
                  '-smp', '1', '-m', '1024'],
         'defines': {'GICD_BASE': '0x08000000', 'GICC_BASE': '0x08010000',
                     'RES_BASE': '0x70000000'},
+        'smp_defines': {'RES_BASE': '0x70000000',
+                        'STACK_TOP': '0x70010000', 'SMP_INDEX_SHIFT': '0'},
         'text': '0x40200000', 'res': 0x70000000,
         'env': {},
     },
@@ -101,6 +105,8 @@ MACHINES = {
                  '-smp', '1', '-m', '1024'],
         'defines': {'GICD_BASE': '0x16001000', 'GICC_BASE': '0x16002000',
                     'RES_BASE': '0x50000000', 'STACK_TOP': '0x5ff00000'},
+        'smp_defines': {'RES_BASE': '0x50000000',
+                        'STACK_TOP': '0x5ff00000', 'SMP_INDEX_SHIFT': '8'},
         'text': '0x40000000', 'res': 0x50000000,
         # CH_AARCH64_RESET keeps the AArch64 reset state so the probe can
         # run; the stock firmware path needs the AArch32 reset instead.
@@ -109,13 +115,15 @@ MACHINES = {
 }
 
 
-def build_probe(name, cfg, tmp):
-    defines = ' '.join(f'-D{k}={v}' for k, v in cfg['defines'].items())
-    obj = tmp / f'{name}.o'
-    elf = tmp / f'{name}.elf'
-    bin_ = tmp / f'{name}.bin'
+def build_probe(name, cfg, tmp, smp=False):
+    src = SMP_PROBE_S if smp else PROBE_S
+    defines = cfg['smp_defines'] if smp else cfg['defines']
+    defines = ' '.join(f'-D{k}={v}' for k, v in defines.items())
+    obj = tmp / f'{name}{"-smp" if smp else ""}.o'
+    elf = tmp / f'{name}{"-smp" if smp else ""}.elf'
+    bin_ = tmp / f'{name}{"-smp" if smp else ""}.bin'
     cc = [f'{CROSS}gcc', '-nostdlib', '-ffreestanding', '-mgeneral-regs-only']
-    subprocess.run(cc + defines.split() + ['-c', str(PROBE_S), '-o', str(obj)],
+    subprocess.run(cc + defines.split() + ['-c', str(src), '-o', str(obj)],
                    check=True)
     subprocess.run([f'{CROSS}ld', f'-Ttext={cfg["text"]}', '-o', str(elf),
                     str(obj)], check=True)
@@ -159,6 +167,54 @@ def monitor_read(sock_path, addr, size):
         for i, v in enumerate(vals):
             mem[base + i * 8] = int(v, 16)
     return mem
+
+
+def run_smp(name, cfg, ncpu, tmp):
+    """Run smp_probe.S on `ncpu` cores; return {slot_index: (magic,mpidr)}."""
+    binary = build_probe(name, cfg, tmp, smp=True)
+    sock = tmp / f'mon-smp-{name}.sock'
+    env = dict(os.environ)
+    env.update(cfg['env'])
+    args = list(cfg['args'])
+    # replace the -smp 1 placeholder with the requested count
+    args[args.index('-smp') + 1] = str(ncpu)
+    loaders = []
+    for cpu in range(ncpu):
+        loaders += ['-device',
+                    f'loader,file={binary},addr={cfg["text"]},'
+                    f'cpu-num={cpu},force-raw=on']
+    cmd = [str(QEMU), *args, '-display', 'none', '-serial', 'none',
+           '-monitor', f'unix:{sock},server,nowait', '-nic', 'none',
+           '-no-reboot', *loaders]
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    res = cfg['res']
+    found = {}
+    deadline = time.time() + 40
+    try:
+        while time.time() < deadline and len(found) < ncpu:
+            if proc.poll() is not None:
+                break
+            try:
+                for i in range(ncpu):
+                    slot = res + i * 0x100
+                    mem = monitor_read(sock, slot, 0x20)
+                    magic = mem.get(slot, 0) & 0xffffffff
+                    mpidr = mem.get(slot + 8, 0)
+                    if magic == 0x4d505053 and mpidr:
+                        found[i] = (magic, mpidr)
+            except (FileNotFoundError, ConnectionRefusedError,
+                    socket.timeout, OSError):
+                pass
+            if len(found) < ncpu:
+                time.sleep(0.7)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    return found
 
 
 def run_machine(name, cfg, tmp):
@@ -219,10 +275,30 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--dump', action='store_true',
                     help='dump raw 0x200-byte result areas')
+    ap.add_argument('--smp', type=int, metavar='N', default=0,
+                    help='also run the SMP probe on N cores per machine')
     args = ap.parse_args()
 
     if not QEMU.exists():
         raise SystemExit(f'QEMU binary not found: {QEMU} (run tools/build.py)')
+
+    if args.smp:
+        ncpu = args.smp
+        print(f'SMP probe on {ncpu} cores:')
+        print(f'{"machine":<10} {"slot":>4} {"MPIDR":>18}  note')
+        for name, cfg in MACHINES.items():
+            found = run_smp(name, cfg, ncpu, Path(tempfile.mkdtemp(
+                prefix=f'arch-smp-{name}-')))
+            for i in range(ncpu):
+                if i in found:
+                    magic, mpidr = found[i]
+                    print(f'{name:<10} {i:>4} 0x{mpidr:016x}  ran')
+                else:
+                    print(f'{name:<10} {i:>4} {"-":>18}  MISSING')
+            missing = ncpu - len(found)
+            if missing:
+                print(f'  -> {missing} core(s) did not report on {name}')
+        return
 
     results = {}
     with tempfile.TemporaryDirectory(prefix='arch-probe-') as t:

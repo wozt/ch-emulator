@@ -82,25 +82,50 @@ unmapped addresses and return bus values on mapped ones:
 > test addresses outside every mapped region. No emulator change was
 > needed — the behaviour was architecturally correct all along.
 
+## SMP probe
+
+`tests/smp_probe.S` — each core drops to EL1/AArch64, reads `MPIDR_EL1`,
+computes a private result slot from its affinity index and stores
+`magic + MPIDR + slot + CNTVCT`, then halts. `tools/arch_probe.py --smp N`
+loads it on N cores (one `loader` device per `cpu-num`) and reports which
+cores reported.
+
+Observed on `-smp 4` (all four cores ran and reported a distinct MPIDR):
+
+| core | virt MPIDR | ch-m7322 MPIDR |
+|---|---|---|
+| 0 | `0x80000000` | `0x80000000` |
+| 1 | `0x80000001` | `0x80000100` |
+| 2 | `0x80000002` | `0x80000200` |
+| 3 | `0x80000003` | `0x80000300` |
+
+Both machines give four distinct cores with correct per-CPU context
+isolation. The **MPIDR encoding differs by design**: QEMU `virt` (GICv2)
+puts the core index in the low bits, while the M7322 — like the SBoot
+boot path, which routes secondaries via `MPIDR` bits `[9:8]` — carries it
+in affinity bits `[15:8]`. ch-m7322's `i << 8` affinity matches the
+firmware's expectation; this is a hardware-faithful difference, not a
+defect.
+
 ## Coverage and limitations
 
 Covered and validated against `virt`: CPU ID space, EL1 system registers,
 generic timer, exception entry/return (data abort, SVC64, alignment),
-exclusive load/store, GICv2 distributor+CPU registers.
+exclusive load/store, GICv2 distributor+CPU registers, and 4-core SMP
+boot with distinct per-core MPIDR/context.
 
-Not yet covered by this probe:
+Not yet covered by these probes:
 
 - **AArch32 execution** — the TV runs AArch32 Linux; a separate AArch32
   probe (different vector table, `SPSR`/`PSTATE` mode bits, `IFSR`/`DFSR`
   instead of `ESR`) is still to be written.
-- **SMP / per-CPU context** — `MPIDR` affinity and `PSCI_CPU_ON` were
-  validated on the OP-TEE reference (`virt`), but a dedicated multi-core
-  probe on ch-m7322 (`-smp 4`) is pending.
 - **GICv2 interrupt delivery** end-to-end (the probe only reads registers;
   it does not raise/acknowledge a real SPI).
 - **Timer interrupts** (the probe reads counters, not `CNTP_CTL`/IRQ).
 
 ## Files
 
-- `tests/arch_probe.S` — the probe (build commands in its header).
-- `tools/arch_probe.py` — reproducible build/run/compare runner.
+- `tests/arch_probe.S` — single-core AArch64 probe (build commands in its header).
+- `tests/smp_probe.S` — per-core SMP/MPIDR probe.
+- `tools/arch_probe.py` — reproducible build/run/compare runner
+  (`--smp N` adds the SMP check).
