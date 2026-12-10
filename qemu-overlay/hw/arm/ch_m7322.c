@@ -172,6 +172,8 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
 
     uint16_t old_aes_ctrl = ch_fcie_reg(regs, 0x247940);
     uint16_t old_aes_status = ch_fcie_reg(regs, 0x2479fc);
+    uint16_t old_aes2_ctrl = ch_fcie_reg(regs, 0x227b40);
+    uint16_t old_aes2_status = ch_fcie_reg(regs, 0x227bfc);
     uint16_t old_sha_ctrl = ch_fcie_reg(regs, CH_SHA_CTRL);
     uint16_t old_rsa_ctrl = ch_fcie_reg(regs, CH_RSA_CTRL);
     uint16_t old_int_exp = ch_fcie_reg(regs, CH_RSA_INT_EXP);
@@ -289,6 +291,18 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
     } else if (offset <= 0x247940 && offset + size > 0x247940 &&
                !(old_aes_ctrl & 1) && (regs[0x247940] & 1)) {
         ch_aes_observe(regs);
+    }
+    if (offset < 0x227bfe && offset + size > 0x227bfc) {
+        regs[0x227bfc] = old_aes2_status;
+        regs[0x227bfd] = old_aes2_status >> 8;
+    }
+    if (offset <= 0x227b40 && offset + size > 0x227b40 &&
+        (regs[0x227b40] & 0x80)) {
+        regs[0x227bfc] = 0;
+        regs[0x227bfd] = 0;
+    } else if (offset <= 0x227b40 && offset + size > 0x227b40 &&
+               !(old_aes2_ctrl & 1) && (regs[0x227b40] & 1)) {
+        ch_aes2_observe(regs);
     }
     /* Event bits are hardware-owned; guest writes only acknowledge them. */
     for (i = 0; i < size; i++) {

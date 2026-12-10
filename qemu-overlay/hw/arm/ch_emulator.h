@@ -147,6 +147,7 @@ int ch_emmc_boot_fd_get(unsigned partition);
 
 /* AES/SHA/RSA engines (ch_crypto.c). */
 void ch_aes_observe(uint8_t *regs);
+void ch_aes2_observe(uint8_t *regs);
 void ch_sha_status(uint8_t *regs);
 void ch_rsa_modexp(uint8_t *regs);
 void ch_sha_direct(uint8_t *regs);

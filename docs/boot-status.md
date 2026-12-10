@@ -208,3 +208,34 @@ bridge**:
 A forward-only write is insufficient (no ack path) and writing the id directly
 races the primary's own writes (`Can't Booting CPU 0` error). Behaviour is
 timing-dependent/flaky (sometimes the chain reaches `<< MStar >>#`).
+
+Implemented in `ch_m7322.c`: `ch_m7322_bridge_release()` copies `{target,id}`
+into the BL31 wait slot, waits for the consumer to clear the id, then clears
+the MCT target/id as the primary's acknowledgement. With SMP=4 all three
+secondaries reach the BL31 dispatcher (`x21=0xfac1/2/3`) and
+`mstar_send_magic_ATF` reports 460.
+
+## RESOLVED — OP-TEE post-ramlog AESDMA2 deadlock (2025-12-10)
+
+After the SMP release fix, CPU0 still stopped after `ramlog_init` in a Thumb
+timeout loop at `0x5e90c440`/`0x5e9e1f56`. The underlying driver was polling
+bit16 of the combined u16-lane status pair at `0x1F227B40+0xb8/+0xbc` — bit0
+of the high lane — for a second AESDMA-compatible engine, distinct from the
+SBoot engine at `0x1F247940`.
+
+The OP-TEE driver layout is the same front-end as the first engine:
+
+- control/mode: `+0x00/+0x04` (start is bit0 of the low lane)
+- source/length: `+0x08/+0x0c`, `+0x10/+0x14`
+- destination/end: `+0x18/+0x1c`, `+0x20/+0x24`
+- key/IV lanes: `+0x40..+0x5c`, `+0x60..+0x7c`
+- completion status: bit0 at `+0xbc`
+
+The observed init operation encrypts the constant `MSTAR_GEN_EXT` as one
+16-byte CBC block. `ch_crypto.c` now models this second engine and completes
+it synchronously. Hidden eFuse keys cannot be reproduced, so keysel-backed
+operations use the programmed key bytes (zero when no key is programmed); this
+is not bit-exact hardware cryptography, but encryption/decryption remains
+self-consistent inside the emulator and, most importantly, the done bit is
+hardware-owned. Result: two AESDMA2 CBC operations complete and the stock boot
+again reaches `jump_to_console start!!` / `<< MStar >>#` with SMP=4.

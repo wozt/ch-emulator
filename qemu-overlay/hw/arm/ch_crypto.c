@@ -139,6 +139,82 @@ static void ch_aes_cbc(uint8_t *regs, uint32_t src, uint32_t dst,
     }
 }
 
+
+/* OP-TEE uses a second AESDMA-compatible engine at RIU 0x227b40.
+ * Its front-end layout matches the SBoot engine at 0x247940:
+ *   ctrl  +0x00/+0x04, src +0x08/+0x0c, len +0x10/+0x14,
+ *   dst   +0x18/+0x1c, end +0x20/+0x24, key +0x40..+0x5c,
+ *   iv    +0x60..+0x7c, status +0xb8/+0xbc.
+ * The driver polls bit0 of the high status lane (+0xbc), seen as bit16
+ * of its combined 32-bit status read. Unlike the SBoot engine this one
+ * is mainly used as a symmetric secure-storage cipher. eFuse keys are
+ * unavailable in the emulator, but the exact key value is not externally
+ * observable: use the programmed key bytes (zero when a hardware key was
+ * requested) so encryption/decryption remain self-consistent. */
+void ch_aes2_observe(uint8_t *regs)
+{
+    const hwaddr base = 0x227b40;
+    uint32_t src = ch_aes_pair(regs, base + 0x08);
+    uint32_t len = ch_aes_pair(regs, base + 0x10);
+    uint32_t dst = ch_aes_pair(regs, base + 0x18);
+    uint32_t end = ch_aes_pair(regs, base + 0x20);
+    uint16_t mode = ch_fcie_reg(regs, base + 0x04);
+    uint16_t keysel = ch_fcie_reg(regs, base + 0x38);
+    bool decrypt = mode == 0xa300;
+    bool bounds = len && !(len & 15) && src < ch_miu0_size &&
+                  dst < ch_miu0_size && len <= ch_miu0_size - src &&
+                  len <= ch_miu0_size - dst && len <= 16 * 1024 * 1024;
+
+    qemu_log_mask(LOG_UNIMP,
+                  "ch-aesdma2: start ctrl=0x%04x mode=0x%04x keysel=0x%04x "
+                  "src=0x%08" PRIx32 " dst=0x%08" PRIx32
+                  " len=%" PRIu32 " end=0x%08" PRIx32 " bounds=%s\n",
+                  ch_fcie_reg(regs, base), mode, keysel, src, dst, len, end,
+                  bounds ? "valid" : "invalid");
+    regs[base + 0xbc] &= ~1;
+    if (!bounds || (mode != 0xa100 && mode != 0xa300)) {
+        return;
+    }
+
+    uint8_t key[16], iv[16];
+    for (unsigned i = 0; i < 8; i++) {
+        uint16_t kw = ch_fcie_reg(regs, base + 0x40 + i * 4);
+        uint16_t vw = ch_fcie_reg(regs, base + 0x60 + i * 4);
+        key[2 * i] = kw;
+        key[2 * i + 1] = kw >> 8;
+        iv[2 * i] = vw;
+        iv[2 * i + 1] = vw >> 8;
+    }
+    g_autofree uint8_t *input = g_malloc(len);
+    g_autofree uint8_t *output = g_malloc(len);
+    Error *err = NULL;
+    QCryptoCipher *cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_128,
+                                               QCRYPTO_CIPHER_MODE_CBC,
+                                               key, sizeof(key), &err);
+    bool ok = cipher &&
+        qcrypto_cipher_setiv(cipher, iv, sizeof(iv), &err) == 0 &&
+        address_space_read(&address_space_memory, 0x20000000ULL + src,
+                           MEMTXATTRS_UNSPECIFIED, input, len) == MEMTX_OK &&
+        (decrypt ? qcrypto_cipher_decrypt(cipher, input, output, len, &err)
+                 : qcrypto_cipher_encrypt(cipher, input, output, len, &err))
+            == 0 &&
+        address_space_write(&address_space_memory, 0x20000000ULL + dst,
+                            MEMTXATTRS_UNSPECIFIED, output, len) == MEMTX_OK;
+    if (cipher) {
+        qcrypto_cipher_free(cipher);
+    }
+    error_free(err);
+    if (!ok) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "ch-aesdma2: CBC-%s len=%u failed\n",
+                      decrypt ? "dec" : "enc", len);
+        return;
+    }
+    regs[base + 0xbc] |= 1;
+    qemu_log_mask(LOG_UNIMP, "ch-aesdma2: CBC-%s len=%u done\n",
+                  decrypt ? "dec" : "enc", len);
+}
+
 void ch_aes_observe(uint8_t *regs)
 {
     uint32_t src = ch_aes_pair(regs, 0x247948);
