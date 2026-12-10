@@ -256,6 +256,8 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                       (unsigned long long)value);
     }
     ch_riu_state_write(opaque, offset, value, size);
+    ch_jpeg_write(opaque, offset, value, size);
+    ch_ge_write(opaque, offset, value, size);
     if (offset < CH_RSA_STAT + 2 && offset + size > CH_RSA_STAT) {
         regs[CH_RSA_STAT] = regs[CH_RSA_STAT + 1] = 0;
     }
@@ -458,6 +460,12 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
                       " size=%u raw=0x%llx\n", offset, size,
                       (unsigned long long)value);
     }
+    /* GE command-queue status. The MStar driver uses the upper queue fields
+     * as free-entry counters and waits before writing even the first command.
+     * Model an idle queue: CMDQ has 8 free entries and CMDQ2 has 16. */
+    if (offset == 0x20501c && size == 2) {
+        value = (value & ~0xfff8ULL) | (8U << 11) | (16U << 3);
+    }
     /* Boot-mode strap at 0x1F001CE0: the TEE loader's is_str helper reads a
      * u16 here and reports STR-present when (val & 0xF000) != 0xF000. With
      * our zeroed regs that made _gIsStr=1, and since the armfw/optee headers
@@ -512,6 +520,8 @@ void ch_m7322_reset(void *opaque)
     uint8_t *regs = opaque;
     ch_mstar_reset(opaque);
     ch_display_reset();
+    ch_jpeg_reset();
+    ch_ge_reset();
     regs[CH_FCIE_RST] = 1;
     ch_fcie_reset_state();
     ch_sha_reset_state(regs);

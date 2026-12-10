@@ -301,3 +301,22 @@ This validates guest-memory scanout, framebuffer address decoding, pitch,
 pixel unpacking and QEMU console integration. It does not yet validate the
 stock firmware bootlogo, XC scaling, panel timing, VSync or all colour modes;
 see `docs/display-emulation.md` for the remaining model boundaries.
+
+## Bootlogo pipeline progress (2025-12-10)
+
+The bootlogo stall after `create instance` was identified as a NJPD JPEG
+completion wait at the NJPD1 status byte lanes (`0x1F2464B0`). The firmware
+had loaded a real 60082-byte JFIF stream into the MRC ring and programmed a
+MWC output buffer at MIU0 offset `0x0ac42000`. `ch_jpeg.c` now performs a
+synchronous baseline JPEG decode with host libjpeg and sets the decode-done
+status. The first observed decode completes as 1920x1088, 4,177,920 bytes of
+packed YUV422 ending at MIU0 offset `0x0b03e000`.
+
+The next stall was not JPEG: Utopia's GE driver waited for a nonzero command
+queue free count. `ch_ge.c` now reports idle queue capacity and executes the
+first synchronous bitblt. The stock firmware blits the decoded 1920x1080 image
+into a YUV422 GOP framebuffer at bus address `0x34400000`, programs
+GOP2G/GWIN0, exits the bootlogo path, and reaches the next independent boot
+milestone (`do_BootKL` / kernel image loading). This is a major display-chain
+breakthrough, though final on-screen validation of colour and composition is
+validated: a headless QEMU screendump shows the white CHiQ logo on black with the same dominant-pixel counts as the reference JPEG. No firmware-derived screenshot is committed.

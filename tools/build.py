@@ -12,7 +12,7 @@ BUILD = ROOT / 'build/qemu'
 TAG = 'v9.2.4'
 URL = 'https://gitlab.com/qemu-project/qemu.git'
 BOARD_SOURCES = ('ch_emulator.c', 'ch_fcie.c', 'ch_crypto.c',
-                 'ch_xiu.c', 'ch_timer.c', 'ch_display.c', 'ch_m7322.c')
+                 'ch_xiu.c', 'ch_timer.c', 'ch_display.c', 'ch_ge.c', 'ch_jpeg.c', 'ch_m7322.c')
 LINE = ("arm_ss.add(when: 'CONFIG_PL011', if_true: files(%s))\n"
         % ', '.join(repr(s) for s in BOARD_SOURCES))
 ANCHOR = "hw_arch += {'arm': arm_ss}"

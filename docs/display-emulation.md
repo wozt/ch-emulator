@@ -108,6 +108,36 @@ The test verifies all eight colour bars without requiring an X/Wayland server.
 It is the first end-to-end proof that real guest memory pixels reach QEMU's
 native `DisplaySurface`.
 
+## NJPD JPEG decoder and GE bitblt models
+
+The bootlogo pipeline is now partly modelled end to end:
+
+```text
+eMMC boot resource -> NJPD memory JPEG ring -> decoded packed YUV422 ->
+GE bitblt/colour conversion -> GOP framebuffer -> QEMU DisplaySurface
+```
+
+`ch_jpeg.c` models the NJPD transport contract used by U-Boot: MRC ring
+addresses, MWC output address, write-one-clear start command and IRQ final
+status. It decodes baseline JPEG with the host libjpeg and writes packed
+YUV422 into guest memory. The observed stock bootlogo input is a 60082-byte
+JFIF stream decoded as 1920x1088 (MCU-aligned height) into MIU memory at
+`0x2ac42000`.
+
+`ch_ge.c` models the first synchronous GE command-queue operations. It reports
+an idle command queue, executes rectangle fill and bitblt commands written to
+the GE0 register bank, supports nearest-neighbour scaling and the RGB565,
+ARGB8888 and packed-YUV422 formats needed by the bootlogo. The observed stock
+operation blits the 1920x1080 JPEG output into a packed-YUV422 framebuffer at
+`0x34400000`.
+
+Live GOP2G traffic showed that M7322 bootlogo programming uses byte addresses
+in `DRAM_RBLK_L/H`, pixel units for H window coordinates and HSIZE, and a
+pitch byte stride derived from HSIZE multiplied by bytes per pixel. The display
+scanner and synthetic test were corrected accordingly. Older MStar 4G
+documentation often describes 32-byte units, so this distinction must be kept
+under review when modelling all GOP variants.
+
 ## Firmware boot observations
 
 After widening the XIU aperture, the stock chain passes panel initialization

@@ -217,9 +217,12 @@ static void ch_gop_read_plane(uint8_t *riu, unsigned gop, unsigned gwin,
     /* DRAM block addresses are in 32-byte units relative to the selected
      * MIU bank. HSIZE is likewise a 32-byte-unit pitch in the normal
      * (non-pixel-addressing) mode used by U-Boot. */
-    p->addr = ((uint32_t)lo | ((uint32_t)hi << 16)) * GOP_WORD_BYTES;
+    /* M7322 GOP2G/1G firmware traffic programs byte addresses and a
+     * horizontal size in pixels. Older 4G documentation often describes
+     * 32-byte units; prefer the empirically observed M7322 bootlogo layout. */
+    p->addr = ((uint32_t)lo | ((uint32_t)hi << 16));
     p->addr += (miusel & 3) ? MIU1_BUS_BASE : MIU0_BUS_BASE;
-    p->pitch = (uint32_t)pitch * GOP_WORD_BYTES;
+    p->pitch = (uint32_t)pitch * (bpp / 8);
     if (!p->pitch) {
         p->enabled = false;
         return;
@@ -227,9 +230,8 @@ static void ch_gop_read_plane(uint8_t *riu, unsigned gop, unsigned gwin,
 
     /* H window positions are aligned memory-access units: 32 bytes hold
      * 8 pixels at 32 bpp or 16 pixels at 16 bpp. */
-    unsigned ppunit = GOP_WORD_BYTES / (bpp / 8);
-    p->src_x = (uint32_t)hstr * ppunit;
-    p->src_w = hend > hstr ? (uint32_t)(hend - hstr) * ppunit : 0;
+    p->src_x = hstr;
+    p->src_w = hend > hstr ? (uint32_t)(hend - hstr) : 0;
     p->src_y = vstr;
     p->src_h = vend > vstr ? (uint32_t)(vend - vstr) : 0;
 
@@ -319,6 +321,23 @@ static void ch_blend_pixel(uint32_t *dst, uint8_t r, uint8_t g, uint8_t b,
     }
 }
 
+static void ch_decode_yuv422_pair(const uint8_t *p, unsigned x,
+                                  uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    /* GOP YUV422 bootlogo scanout uses GE destination order 1:
+     * packed Cr Y1 Cb Y0 bytes. */
+    unsigned yy = (x & 1) ? p[1] : p[3];
+    int cb = (int)p[2] - 128;
+    int cr = (int)p[0] - 128;
+    int y = yy;
+    int rr = y + ((359 * cr) >> 8);
+    int gg = y - ((88 * cb + 183 * cr) >> 8);
+    int bb = y + ((454 * cb) >> 8);
+    *r = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
+    *g = gg < 0 ? 0 : (gg > 255 ? 255 : gg);
+    *b = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
+}
+
 static void ch_render_plane(ChDisplayState *s, ChGwinPlane *p,
                             uint32_t *fb, int surface_w, int surface_h)
 {
@@ -363,7 +382,12 @@ static void ch_render_plane(ChDisplayState *s, ChGwinPlane *p,
             } else {
                 raw = (uint32_t)row[off] | ((uint32_t)row[off + 1] << 8);
             }
-            ch_decode_rgb(raw, p->fmt, &r, &g, &b, &a);
+            if (p->fmt == GOP_FMT_YUV422) {
+                a = 0xff;
+                ch_decode_yuv422_pair(row + (sx & ~1U) * 2, sx, &r, &g, &b);
+            } else {
+                ch_decode_rgb(raw, p->fmt, &r, &g, &b, &a);
+            }
             if (p->blend) {
                 a = (uint8_t)((a * p->alpha) / 255);
             } else if (p->alpha < 0xff && p->alpha) {
