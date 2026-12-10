@@ -131,6 +131,11 @@ void ch_mstar_devices(MachineState *ms, int regshift);
 uint64_t ch_riu_state_read(void *opaque, hwaddr offset, unsigned size);
 void ch_riu_state_write(void *opaque, hwaddr offset, uint64_t value,
                         unsigned size);
+/* Verbose per-access register tracing (CH_TRACE_REGS=1). Real firmware
+ * issues thousands of MMIO accesses/sec, so the default -d unimp stream is
+ * flooded with ch-riu/ch-timer/ch-xiu register dumps. Those are gated
+ * behind this flag; milestone and error events stay unconditional. */
+bool ch_trace_regs(void);
 
 /* FCIE/eMMC engine (ch_fcie.c). */
 void ch_emmc_open(void);

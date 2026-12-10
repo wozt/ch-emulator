@@ -9,6 +9,15 @@
 
 static bool ch_ram_mapped;
 
+bool ch_trace_regs(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        enabled = g_getenv("CH_TRACE_REGS") != NULL;
+    }
+    return enabled;
+}
+
 ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base, int64_t mpidr)
 {
     Object *cpu;
@@ -78,16 +87,20 @@ DEFINE_MACHINE("ch-emulator32", ch_emulator32_machine_init)
 
 static uint64_t ch_riu_read(void *opaque, hwaddr offset, unsigned size)
 {
-    qemu_log_mask(LOG_UNIMP, "ch-riu: read offset=0x%" HWADDR_PRIx
-                  " size=%u\n", offset, size);
+    if (ch_trace_regs()) {
+        qemu_log_mask(LOG_UNIMP, "ch-riu: read offset=0x%" HWADDR_PRIx
+                      " size=%u\n", offset, size);
+    }
     return 0;
 }
 
 static void ch_riu_write(void *opaque, hwaddr offset, uint64_t value,
                          unsigned size)
 {
-    qemu_log_mask(LOG_UNIMP, "ch-riu: write offset=0x%" HWADDR_PRIx
-                  " size=%u value=0x%" PRIx64 "\n", offset, size, value);
+    if (ch_trace_regs()) {
+        qemu_log_mask(LOG_UNIMP, "ch-riu: write offset=0x%" HWADDR_PRIx
+                      " size=%u value=0x%" PRIx64 "\n", offset, size, value);
+    }
 }
 
 static const MemoryRegionOps ch_riu_ops = {
@@ -141,7 +154,7 @@ uint64_t ch_riu_state_read(void *opaque, hwaddr offset, unsigned size)
     if (ch_crypto_sensitive(offset, size)) {
         return value;
     }
-    if (ch_sample_read(ch_riu_samples, offset, size, value)) {
+    if (ch_trace_regs() && ch_sample_read(ch_riu_samples, offset, size, value)) {
         qemu_log_mask(LOG_UNIMP, "ch-riu-state: read offset=0x%" HWADDR_PRIx
                       " size=%u value=0x%" PRIx64 "\n", offset, size, value);
     }

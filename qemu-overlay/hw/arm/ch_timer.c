@@ -43,7 +43,8 @@ static uint64_t ch_timer_read(void *opaque, hwaddr offset, unsigned size)
     }
     /* Sample polling traffic even when alternating registers/values. */
     t->reads++;
-    if (t->reads <= 32 || !(t->reads & (t->reads - 1))) {
+    if (ch_trace_regs() &&
+        (t->reads <= 32 || !(t->reads & (t->reads - 1)))) {
         qemu_log_mask(LOG_UNIMP, "ch-timer: read offset=0x%" HWADDR_PRIx
                       " size=%u value=0x%x reads=%" PRIu64 "\n",
                       offset, size, value, t->reads);
@@ -71,8 +72,10 @@ static void ch_timer_write(void *opaque, hwaddr offset, uint64_t value,
     case 8: t->max = (t->max & 0xffff0000U) | (value & 0xffff); break;
     case 12: t->max = (t->max & 0xffffU) | ((value & 0xffff) << 16); break;
     }
-    qemu_log_mask(LOG_UNIMP, "ch-timer: write offset=0x%" HWADDR_PRIx
-                  " size=%u value=0x%" PRIx64 "\n", offset, size, value);
+    if (ch_trace_regs()) {
+        qemu_log_mask(LOG_UNIMP, "ch-timer: write offset=0x%" HWADDR_PRIx
+                      " size=%u value=0x%" PRIx64 "\n", offset, size, value);
+    }
 }
 
 static const MemoryRegionOps ch_timer_ops = {

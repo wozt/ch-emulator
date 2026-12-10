@@ -19,6 +19,10 @@
 #                   set to a path to log to file instead)
 #   SERIAL          full -serial spec       (overrides UART_LOG/stdin)
 #   TRACE_LOG       QEMU -D log file        (default: logs/sboot-trace.log)
+#   CH_TRACE_REGS   set to any value        (default: unset = concise logs.
+#                   Per-access MMIO register dumps - ch-riu/ch-riu-state/
+#                   ch-timer/ch-xiu/ch-str/ch-magic - are gated behind this;
+#                   milestone events (ch-smc64, ch-exc3) and errors always log)
 #
 # No timeout: Ctrl+C stops QEMU cleanly.
 set -eu

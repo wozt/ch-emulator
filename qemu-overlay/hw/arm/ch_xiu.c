@@ -20,7 +20,8 @@ static uint64_t ch_xiu_read(void *opaque, hwaddr offset, unsigned size)
         /* SHA streaming: accept one 16-byte W-FIFO entry per poll. */
         value = (value & ~0x1ffULL) | 0x11;
     }
-    if (ch_sample_read(ch_xiu_samples, offset, size, value)) {
+    if (ch_trace_regs() &&
+        ch_sample_read(ch_xiu_samples, offset, size, value)) {
         qemu_log_mask(LOG_UNIMP, "ch-xiu: read offset=0x%" HWADDR_PRIx
                       " size=%u value=0x%" PRIx64 "\n", offset, size, value);
     }
@@ -37,7 +38,8 @@ static void ch_xiu_write(void *opaque, hwaddr offset, uint64_t value,
         regs[offset + i] = value >> (8 * i);
     }
     ch_sha_stream_feed(regs, offset, size);
-    if (ch_sample_read(ch_xiu_writes, offset, size, value)) {
+    if (ch_trace_regs() &&
+        ch_sample_read(ch_xiu_writes, offset, size, value)) {
         qemu_log_mask(LOG_UNIMP, "ch-xiu: write offset=0x%" HWADDR_PRIx
                       " size=%u value=0x%" PRIx64 "\n", offset, size, value);
     }

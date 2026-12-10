@@ -92,12 +92,12 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         value = 0xdead;
     }
     ch_m7322_kick_parked();
-    if (offset >= 0x206780 && offset < 0x2067a0) {
+    if (ch_trace_regs() && offset >= 0x206780 && offset < 0x2067a0) {
         qemu_log_mask(LOG_UNIMP, "ch-magic: write offset=0x%" HWADDR_PRIx
                       " size=%u value=0x%" PRIx64 "\n",
                       offset, size, value);
     }
-    if (offset >= 0x72b8 && offset < 0x72d8) {
+    if (ch_trace_regs() && offset >= 0x72b8 && offset < 0x72d8) {
         qemu_log_mask(LOG_UNIMP, "ch-str: write offset=0x%" HWADDR_PRIx
                       " size=%u value=0x%llx\n", offset, size,
                       (unsigned long long)value);
@@ -288,7 +288,7 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
             value |= 1ULL << bit;
         }
     }
-    if (offset >= 0x72b8 && offset < 0x72d8) {
+    if (ch_trace_regs() && offset >= 0x72b8 && offset < 0x72d8) {
         qemu_log_mask(LOG_UNIMP, "ch-str: read offset=0x%" HWADDR_PRIx
                       " size=%u raw=0x%llx\n", offset, size,
                       (unsigned long long)value);
