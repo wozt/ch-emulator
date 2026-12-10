@@ -4,8 +4,10 @@ static ChReadSample ch_xiu_samples[256], ch_xiu_writes[256];
 
 /* SDK XIU base; 64 KiB is an experimental aperture, not a silicon size. */
 #define CH_XIU_BASE 0x1f600000ULL
-/* XIU/GPIO share this aperture on M7322; GPIO banks reach past 0x1F627000. */
-#define CH_XIU_SIZE 0x40000ULL
+/* XIU/XC extended banks share this aperture on M7322. The panel
+ * driver reaches at least 0x1F661B48; use the same 4 MiB span as the
+ * PM RIU window so high register banks decode instead of aborting. */
+#define CH_XIU_SIZE 0x400000ULL
 
 static uint64_t ch_xiu_read(void *opaque, hwaddr offset, unsigned size)
 {

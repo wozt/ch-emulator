@@ -183,10 +183,20 @@ the USB-upgrade wait at `Ticking:`. The reset state now models all eight
 unpressed ADC channels near full scale (`0x3fc`, bits [9:2] read as `0xff`).
 
 Current frontier after those fixes: U-Boot reports the correct idle key
-(`u8KeyPad_KeyVal [0xFF]`), enters the normal boot path, starts panel init,
-then takes a data abort around `MDrv_PNL_Init` with `pc=0x24c004f0`,
-`lr=0x24ce9d74`. The panel/scaler RIU block (`0x1f600000` neighborhood) is
-the next hardware surface to model.
+(`u8KeyPad_KeyVal [0xFF]`), enters the normal boot path and completes the
+first panel/MOD initialization. It now reaches `[AT][MB][bootlogo begin][0]`
+and starts reading boot-logo data from eMMC.
+
+The former data abort after `g_ptr_XCExtendRiuBaseAddr = 1F600000` was a
+memory-map gap rather than a panel-driver exception to suppress. The faulting
+store targeted `0x1f661b48`; the emulated XIU aperture initially ended at
+`0x1f640000`. M7322 U-Boot RIU tables show that this aperture carries the
+high non-PM banks, including the direct scaler/XC and GOP register banks, so
+the XIU window is now 4 MiB. The exact visible abort PC was the U-Boot abort
+trampoline, not the faulting instruction; the faulting access was the store
+near the return address (`0x24ce9d74`). With the aperture corrected the abort
+is gone and panel initialization logs `LINK TYPE = EXT` plus the Vx1 division
+messages before boot-logo loading.
 
 ## TEE seed injection (important)
 
