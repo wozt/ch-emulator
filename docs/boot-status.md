@@ -1,19 +1,23 @@
-# Boot status — U-Boot console reached; secure-world SMP in progress
+# Boot status — full secure chain boots; U-Boot reached; secure-auth frontier
 
 The stock SBoot chain boots end-to-end on `ch-emulator-m7322` up to the
-U-Boot prompt `<< MStar >>#` **without** the TEE seed. Observed with
-`tools/sboot.sh` / `tools/boot.py` against the `backup_02_12_2026` eMMC
-image: sboot.bin → eMMC scan → TEE loader → BDMA keybank → RSA auth →
-AES decrypt → RPMB anti-rollback → SMC → BL31/armfw (AArch64 EL3) →
-OP-TEE skipped → U-Boot 2011.06 → console.
+U-Boot prompt `<< MStar >>#`. With `SEED_TEE=firmware/efuse-seed-tee.bin`
+the **complete secure chain now runs**: sboot.bin → eMMC scan → TEE
+loader → BDMA keybank → RSA auth → AES decrypt → RPMB anti-rollback →
+SMC → BL31/armfw (AArch64 EL3) → **OP-TEE (BL32) full init** → U-Boot
+2011.06 in RAM → secure-boot image authentication.
 
-With `SEED_TEE=firmware/efuse-seed-tee.bin` the real secure chain runs
-further: RPMB key check returns `*` (key already written) and the guest
-then hits the current blocker below.
+OP-TEE init required two register models (TSP_CTRL done flag + the
+SECISR/secure-command status at `0x1F202C04`), both reverse-engineered
+from the OP-TEE driver. See "RESOLVED — OP-TEE init" below.
 
-Boot takes roughly 60–90 s under TCG. The phase between
-`eMMC_RPMB_Check_Program_Key` and `jump_to_console start!!` is silent;
-this is normal compute time, not a hang.
+The current frontier is `Secure_doAuthentication`: U-Boot verifies the
+next-stage (kernel) signature and fails, dropping to the console. See
+"CURRENT FRONTIER" below.
+
+Boot takes roughly 2–5 min under TCG (OP-TEE secure-storage crypto is the
+slow part). The phase between `eMMC_RPMB_Check_Program_Key` and
+`jump_to_console start!!` is normal compute time, not a hang.
 
 ## Expected non-fatal errors
 
@@ -118,27 +122,43 @@ Notes:
   `VBAR+0x600 = 0x5e80be00` (`msr daifclr` → `esr_el3` EC check for
   SMC64=0x13 / SMC32=0x17).
 
-## NEXT MILESTONE — OP-TEE (BL32) init, TSP DMA done flag (fixed)
+## RESOLVED — OP-TEE (BL32) init completes; U-Boot boots
 
 With `SMP=4` + `SEED_TEE`, BL31 reaches `BL3-1: Initializing BL3-2` and
-OP-TEE (BL32, AArch32 at `0x5e9xxxxx`) starts up (`[Ramlog] ramlog_init`).
-It then stalled polling a TSP0 DMA status register:
+OP-TEE (BL32, AArch32 at `0x5e9xxxxx`) runs to completion. Two register
+models were needed, both reverse-engineered from the OP-TEE Thumb driver
+(dumped via `pmemsave` + `objdump -M force-thumb`):
 
-- Register `0x1F202BE8` = `TSP_CTRL` (NON_PM reg `0x15F4`), with
-  `TSP_DMA_RADDR0/1` (`0x15F0/F1`) and `TSP_DMA_RNUM0/1` (`0x15F2/F3`).
-- OP-TEE writes RADDR/RNUM once, issues `TSP_CTRL` commands, then polls
-  `TSP_CTRL` waiting for **bit3 (0x8)** = "transfer complete" (verified by
-  disassembling the loop at `0x5e9dbba8`: `ldrh`/`lsls #28`/`bpl`).
-- Our stateful RIU echoed the written command back, so bit3 stayed 0 and
-  the poll looped forever.
+1. **TSP0 DMA done flag** — `0x1F202BE8` = `TSP_CTRL` (NON_PM `0x15F4`).
+   OP-TEE polls bit3 (0x8) = "transfer complete" (loop at `0x5e9dbba8`).
+   `ch_m7322_riu_read` sets bit3 on `TSP_CTRL` reads.
 
-Fix: `ch_m7322_riu_read` now sets bit3 on `TSP_CTRL` reads to model
-instant DMA completion (same pattern as the existing eFuse/STR busy-flag
-handling). OP-TEE then runs many TSP DMA + crypto-engine (SHA/AES at
-`0x247xxx`) operations — real secure-storage/RPMB work that is simply
-slow under TCG. CPU PC keeps moving (`0x5e90c440`/`0x5e9dbbfc`, varying
-SP), i.e. forward progress, not a hang. Longer `timeout` is needed for
-full OP-TEE init; U-Boot/Linux handoff is the next thing to reach.
+2. **Secure-command status** — after the DMA poll, OP-TEE issues secure
+   commands through a mailbox: it writes a command code to
+   `SECISR_ACKCODE2` (`0x1F202B04`, NON_PM `0x1582`) — `0x100` then `0x4000`
+   — then waits for `[0x2B04]==0` AND `[0x2C04]==code`. `0x1F202C04`
+   (NON_PM `0x1602`) is the engine's completion-status register. The
+   stateful RIU echoed the ack write back, so both conditions failed and
+   the driver retried forever (the "same loop" seen on UART/trace).
+   `ch_m7322.c` now records the `0x2B04` write into `ch_sec_cmd_code`,
+   returns 0 on `0x2B04` reads (ack consumed) and `ch_sec_cmd_code` on
+   `0x2C04` reads (instant completion).
+
+Result: OP-TEE finishes init (incl. RPMB/secure-storage crypto), BL31
+hands off, and **U-Boot 2011.06 boots in RAM** (`U-Boot at: 24C00000`,
+DRAM 86 MiB, eMMC 3.63 GB, MAC detected). Boot then reaches
+`Secure_doAuthentication` → **secure-boot signature check FAILS**
+(`Auth CustomerKeyBank FAIL`) → `jump_to_console` → `<< MStar >>#`.
+
+## CURRENT FRONTIER — secure-boot authentication (`Secure_doAuthentication`)
+
+U-Boot verifies the next-stage image signature (RSA + SHA over the KL
+kernel partition) before `bootm`. It fails and drops to the console.
+Open question: is this (a) correct secure-boot behaviour for an image not
+signed/authorized for this config, or (b) an emulation bug in the RSA/SHA
+engine path or eFuse/keybank data feeding the verify? The hex dump printed
+by `Secure_doAuthentication` (signature/digest) is the data to compare
+against a known-good signature.
 
 ## TEE seed injection (important)
 

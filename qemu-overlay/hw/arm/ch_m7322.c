@@ -7,6 +7,7 @@ void helper_rebuild_hflags_a64(CPUARMState *env, int el);
 static uint8_t *ch_sram_ptr;
 static uint64_t ch_sram_size = 64 * 1024;
 static uint8_t *ch_rsa_keybuf;
+static uint16_t ch_sec_cmd_code;
 static ARMCPU *ch_m7322_cpus[8];
 static unsigned ch_m7322_ncpus;
 /* Park stub kept for the legacy loader layout: if a secondary core is
@@ -90,6 +91,13 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
      * Answer instantly; no resident STR agent is emulated yet. */
     if (offset == 0x1d54 && size == 4 && value == 0xbabe) {
         value = 0xdead;
+    }
+    /* SECISR_ACKCODE2 (0x1F202B04): the secure command engine consumes the
+     * guest's acknowledge write; reads of the ack register must report 0.
+     * The completion code is echoed on the status register 0x1F202C04 so
+     * the driver's "wait for status == issued code" poll can finish. */
+    if (offset == 0x202b04 && size == 2) {
+        ch_sec_cmd_code = (uint16_t)value;
     }
     ch_m7322_kick_parked();
     if (ch_trace_regs() && offset >= 0x206780 && offset < 0x2067a0) {
@@ -313,6 +321,15 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
         if (bit >= 0 && bit < 64) {
             value |= 1ULL << bit;
         }
+    }
+    /* SECISR_ACKCODE2 read reports no pending acknowledge (the guest's
+     * write is consumed by the engine), and the secure command status at
+     * 0x1F202C04 echoes the issued code once the operation completes. */
+    if (offset == 0x202b04 && size == 2) {
+        return 0;
+    }
+    if (offset == 0x202c04 && size == 2) {
+        return ch_sec_cmd_code;
     }
     /* STR flag at 0x1F0072C8 (ns_uboot_is_str reads a u16 there and checks
      * the high byte for 0x55/0x66). Our machine only ever cold-boots:
