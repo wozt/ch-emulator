@@ -485,7 +485,10 @@ static void ch_m7322_start(MachineState *ms)
      * class init above: class init runs at type registration for every
      * machine and would leak this flag into unrelated machines such as
      * `virt`. Must be set before the CPUs are realized below. */
-    arm_cpu_force_aarch32_reset = true;
+    /* CH_AARCH64_RESET=1 keeps the AArch64 reset state so synthetic
+     * bare-metal probes (tests/arch_probe.S) can run on this machine;
+     * the stock firmware path always needs the AArch32 reset. */
+    arm_cpu_force_aarch32_reset = !getenv("CH_AARCH64_RESET");
     ch_emmc_open();
     ch_boot_window_init(ms);
     /* The M7322 boots as a cluster: CPU0 runs the secure monitor
