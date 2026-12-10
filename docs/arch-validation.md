@@ -4,7 +4,8 @@ Synthetic, firmware-independent validation of the Cortex-A55 CPU model and
 the machine exception/memory behaviour. The reference machine is stock QEMU
 `virt,secure=on,gic-version=2 -cpu cortex-a55` (the same CPU model our
 emulator exposes). No manufacturer firmware, keys or assertions are
-involved; the probe is a bare-metal AArch64 payload we wrote ourselves.
+involved; the probes are bare-metal payloads we wrote ourselves, in both
+AArch64 and AArch32 (the firmware's actual boot state).
 
 ## Probe
 
@@ -107,25 +108,93 @@ in affinity bits `[15:8]`. ch-m7322's `i << 8` affinity matches the
 firmware's expectation; this is a hardware-faithful difference, not a
 defect.
 
+## AArch32 probe
+
+`tests/arch_probe32.S` — freestanding AArch32 (ARM state) probe for the
+**real firmware boot path**: ch-m7322 resets into AArch32 SVC/EL1 by default
+(no `CH_AARCH64_RESET` needed), exactly like the stock sboot chain. The probe
+is stackless in its exception handlers (banked `SP_*` are 0 at reset) and
+keeps loop state in callee-saved `r4`–`r9`.
+
+On `virt`, which resets at EL3/AArch64, a tiny AArch64 shim
+(`tests/arch32_shim.S`) programs `SPSR_EL3=0xd3` (AArch32 SVC, DAIF masked)
+and `ELR_EL3=<probe>` then `eret`s — reproducing the same AArch32 entry on
+the reference machine. `virt` leaves EL1 configured for AArch32 at reset
+(`SCR_EL3.RW=0`), so no extra setup is needed.
+
+The probe records entry `CPSR`, all CP15 ID registers (`ID_PFR0/1`,
+`ID_DFR0`, `ID_AFR0`, `ID_MMFR0-3`, `ID_ISAR0-3`), EL1 sysregs (`SCTLR`,
+`ACTLR`, `CNTFRQ`), then exercises a table of faulting/mapped addresses
+(storing the per-address `DFAR` via shared registers `r5`/`r6`), issues
+`svc #0`, tests `ldrex`/`strex`, and reads GICv2 registers.
+
+`tools/arch_probe.py --a32` builds and compares both.
+
+### AArch32 observed results
+
+Every architectural field matches between `virt` and `ch-m7322`:
+
+- `MIDR = 0x412fd050`, `MPIDR = 0x80000000`, `CNTFRQ = 0x03b9aca0`;
+- all `ID_PFR/DFR/AFR/MMFR/ISAR` registers identical except `ID_PFR1`;
+- `SCTLR = 0x30c50838`, `ACTLR = 0`;
+- exceptions: `EXC_COUNT = 5` on both; per-address `DFAR` table identical
+  for the shared addresses;
+- `svc #0` returns cleanly (`FLAG_SVC=1`); exclusives
+  `strex=0`/`ldrex=0x1234`/mem=`0x5678`;
+- `GICC_CTLR = 0x3ff`.
+
+#### AArch32 exception-return subtlety
+
+For `svc`/`undef` the saved `LR_<mode>` already points at the **next**
+instruction (exception offset 0 for `EXCP_SWI`, 4 for `EXCP_UDEF` in
+`take_aarch32_exception`), whereas data aborts save `PC+8`. A handler must
+therefore return with `subs pc, lr, #0` for SVC — subtracting 4 re-executes
+the `svc` and livelocks. The probe encodes this; it is an easy trap for
+bare-metal AArch32 exception code.
+
+#### Explained AArch32 differences (`DIFF*`)
+
+| Field | virt | ch-m7322 | Reason |
+|---|---|---|---|
+| `CPSR` | `0xd3` | `0x400001d3` | mode=SVC, ARM state, DAIF masked identical; only residual NZCV/IT flag bits from reset differ. |
+| `ID_PFR1` | `0x00010011` | `0x00011011` | `ID_PFR1.VIRTUALIZATION[15:12]`: virt clears EL2 under TCG (`has_el2=false`); ch keeps EL2 — same root cause as AArch64 `ID_AA64PFR0.EL2`. |
+| `GICD_TYPER` | `0x408` | `0x7` | GIC size config (num-irq 256 on ch vs larger on virt). |
+
+#### Per-address abort behaviour (AArch32)
+
+| Address | virt | ch-m7322 |
+|---|---|---|
+| `0xf0000000` | fault, DFAR exact | fault, DFAR exact |
+| `0xe0000000` | fault, DFAR exact | fault, DFAR exact |
+| `0x10000000` | mapped → no fault | unmapped → fault |
+| `0xdead0000` | unmapped → fault | MIU1 RAM → no fault |
+| `0xdeadbeef` | fault (DFAR exact) | fault (DFAR exact) |
+
+The two "mismatch" rows are memory-map differences, not architectural ones:
+`0x10000000` is mapped on `virt` but not on ch; `0xdead0000` lies inside
+ch's MIU1 bank (`0xA0000000`–`0xE0000000`) so it correctly reads as RAM.
+
 ## Coverage and limitations
 
-Covered and validated against `virt`: CPU ID space, EL1 system registers,
-generic timer, exception entry/return (data abort, SVC64, alignment),
-exclusive load/store, GICv2 distributor+CPU registers, and 4-core SMP
-boot with distinct per-core MPIDR/context.
+Covered and validated against `virt`: CPU ID space (AArch64 **and**
+AArch32), EL1 system registers, generic timer, exception entry/return
+(data abort, SVC, alignment), exclusive load/store, GICv2
+distributor+CPU registers, and 4-core SMP boot with distinct per-core
+MPIDR/context.
 
 Not yet covered by these probes:
 
-- **AArch32 execution** — the TV runs AArch32 Linux; a separate AArch32
-  probe (different vector table, `SPSR`/`PSTATE` mode bits, `IFSR`/`DFSR`
-  instead of `ESR`) is still to be written.
 - **GICv2 interrupt delivery** end-to-end (the probe only reads registers;
   it does not raise/acknowledge a real SPI).
 - **Timer interrupts** (the probe reads counters, not `CNTP_CTL`/IRQ).
+- **AArch32 SMP** (the SMP probe is AArch64-only; ch routes secondaries via
+  `MPIDR[9:8]` which is already validated).
 
 ## Files
 
 - `tests/arch_probe.S` — single-core AArch64 probe (build commands in its header).
+- `tests/arch_probe32.S` — single-core AArch32 probe (real firmware path).
+- `tests/arch32_shim.S` — AArch64 EL3→AArch32 shim used only on `virt`.
 - `tests/smp_probe.S` — per-core SMP/MPIDR probe.
 - `tools/arch_probe.py` — reproducible build/run/compare runner
-  (`--smp N` adds the SMP check).
+  (`--a32` for the AArch32 probe, `--smp N` adds the SMP check).
