@@ -150,15 +150,43 @@ DRAM 86 MiB, eMMC 3.63 GB, MAC detected). Boot then reaches
 `Secure_doAuthentication` → **secure-boot signature check FAILS**
 (`Auth CustomerKeyBank FAIL`) → `jump_to_console` → `<< MStar >>#`.
 
-## CURRENT FRONTIER — secure-boot authentication (`Secure_doAuthentication`)
+## RESOLVED — REE CustomerKeyBank authentication is absent, PATCH AUTH applies
 
-U-Boot verifies the next-stage image signature (RSA + SHA over the KL
-kernel partition) before `bootm`. It fails and drops to the console.
-Open question: is this (a) correct secure-boot behaviour for an image not
-signed/authorized for this config, or (b) an emulation bug in the RSA/SHA
-engine path or eFuse/keybank data feeding the verify? The hex dump printed
-by `Secure_doAuthentication` (signature/digest) is the data to compare
-against a known-good signature.
+The `Secure_doAuthentication` failure seen in U-Boot is the customer
+keybank validation (`Auth CustomerKeyBank FAIL`), not a kernel-image crypto
+emulation bug. Offline verification shows that the emulated RSA modular
+exponentiation and SHA-256 both reproduce the guest values exactly. The
+mismatch is key material: this TV does not contain a valid REE/customer
+keybank, so the same authentication also fails on real hardware and drops to
+the console. The TEE keybank used for OP-TEE/armfw is present and does
+authenticate correctly.
+
+The hardware workaround documented in chiqtvhack is **PATCH AUTH**: once
+U-Boot is resident in DRAM, overwrite the `Secure_doAuthentication` prologue
+with `mov r0, #0; bx lr` (`e3a00000 e12fff1e`). This is a runtime-only
+operator patch; it does not modify the eMMC image and is lost on reboot.
+
+The emulator reproduces the effect of that workaround. When
+`CH_PATCH_AUTH=1` (the default in `tools/sboot.sh`; set `PATCH_AUTH=0` to
+disable), QEMU scans the relocated U-Boot window below `0x24c00000` for the
+known prologue bytes (`e59fc3f0 e92d4ef0`) and patches them once in DRAM at
+`0x24c4a71c`. The patch is applied as soon as the relocated image appears so
+that an unattended emulation can continue; this is earlier than the manual
+hardware procedure, which patches at the console after the first failure.
+It is intentionally a model of the hardware hack, not a claim that secure
+boot validated the missing keybank.
+
+With PATCH AUTH the keybank error disappears and U-Boot enters its normal
+boot path. The next emulation bug exposed there was the PM SAR ADC idle
+state: zeroed ADC registers decoded as `KEYPAD_FORCEUGRADE_KEY` and wedged
+the USB-upgrade wait at `Ticking:`. The reset state now models all eight
+unpressed ADC channels near full scale (`0x3fc`, bits [9:2] read as `0xff`).
+
+Current frontier after those fixes: U-Boot reports the correct idle key
+(`u8KeyPad_KeyVal [0xFF]`), enters the normal boot path, starts panel init,
+then takes a data abort around `MDrv_PNL_Init` with `pc=0x24c004f0`,
+`lr=0x24ce9d74`. The panel/scaler RIU block (`0x1f600000` neighborhood) is
+the next hardware surface to model.
 
 ## TEE seed injection (important)
 

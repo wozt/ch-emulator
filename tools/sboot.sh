@@ -25,6 +25,9 @@
 #                   Per-access MMIO register dumps - ch-riu/ch-riu-state/
 #                   ch-timer/ch-xiu/ch-str/ch-magic - are gated behind this;
 #                   milestone events (ch-smc64, ch-exc3) and errors always log)
+#   PATCH_AUTH      1 applies the hardware-compatible runtime U-Boot auth
+#                   bypass after relocation (default: 1; set 0 for strict
+#                   secure-boot behaviour)
 #
 # No timeout: Ctrl+C stops QEMU cleanly.
 set -eu
@@ -42,6 +45,7 @@ SRAM_RSA_KEY=${SRAM_RSA_KEY:-$ROOT/firmware/sram-rsa-key.bin}
 QEMU_MEM=${QEMU_MEM:-1024M}
 SRAM_SIZE=${SRAM_SIZE:-131072}
 SMP=${SMP:-4}
+PATCH_AUTH=${PATCH_AUTH:-1}
 UART_LOG=${UART_LOG:-}
 SERIAL=${SERIAL:-}
 TRACE_LOG=${TRACE_LOG:-$ROOT/logs/sboot-trace.log}
@@ -58,6 +62,7 @@ fi
 
 export CH_SRAM_SIZE=$SRAM_SIZE
 export CH_AES_EXPERIMENTAL=1
+export CH_PATCH_AUTH=$PATCH_AUTH
 if [ -n "$SEED_TEE" ]; then
     export CH_EFUSE_SEED_TEE=$SEED_TEE
 fi

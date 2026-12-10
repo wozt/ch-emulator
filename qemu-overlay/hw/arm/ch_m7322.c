@@ -151,10 +151,62 @@ static void ch_m7322_bridge_release(void)
     ch_bl31_release_pending = false;
 }
 
+/* Runtime equivalent of the hardware PATCH AUTH procedure. On the TV the
+ * operator patches U-Boot's Secure_doAuthentication prologue in DRAM to
+ * `mov r0, #0; bx lr` because this board has no valid REE customer keybank.
+ * The emulator reproduces that operator action after U-Boot is relocated:
+ * scan the small window below the relocated 0x24c00000 image for the known
+ * prologue and patch it once. This is deliberately opt-out in sboot.sh and
+ * does not modify the eMMC image. */
+#define CH_UBOOT_SCAN_HOST_OFF 0x04c00000ULL
+#define CH_UBOOT_SCAN_LEN      0x00100000ULL
+
+static uint8_t *ch_miu0_host;
+static uint64_t ch_miu0_host_size;
+static bool ch_auth_patch_done;
+
+static void ch_auth_patch_poll(void)
+{
+    static const uint8_t prologue[8] = {
+        0xf0, 0xc3, 0x9f, 0xe5, /* ldr ip, [pc, #1008] */
+        0xf0, 0x4e, 0x2d, 0xe9, /* push {r4-r7,r9-r11,lr} */
+    };
+    static const uint8_t patch[8] = {
+        0x00, 0x00, 0xa0, 0xe3, /* mov r0, #0 */
+        0x1e, 0xff, 0x2f, 0xe1, /* bx lr */
+    };
+    uint64_t off;
+
+    if (ch_auth_patch_done) {
+        return;
+    }
+    if (!getenv("CH_PATCH_AUTH") || !strcmp(getenv("CH_PATCH_AUTH"), "0")) {
+        return;
+    }
+    if (!ch_miu0_host ||
+        ch_miu0_host_size < CH_UBOOT_SCAN_HOST_OFF + CH_UBOOT_SCAN_LEN) {
+        return;
+    }
+    for (off = 0; off + sizeof(prologue) <= CH_UBOOT_SCAN_LEN; off += 4) {
+        uint8_t *p = ch_miu0_host + CH_UBOOT_SCAN_HOST_OFF + off;
+        if (!memcmp(p, prologue, sizeof(prologue))) {
+            memcpy(p, patch, sizeof(patch));
+            ch_auth_patch_done = true;
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-auth: PATCH AUTH applied at 0x%llx"
+                          " (hardware-compatible runtime bypass)\n",
+                          (unsigned long long)(0x20000000ULL +
+                                               CH_UBOOT_SCAN_HOST_OFF + off));
+            return;
+        }
+    }
+}
+
 static void ch_m7322_kick_cb(void *opaque)
 {
     ch_m7322_kick_parked();
     ch_m7322_bridge_release();
+    ch_auth_patch_poll();
     timer_mod(ch_m7322_kick_timer,
               qemu_clock_get_ns(QEMU_CLOCK_HOST) + 50 * 1000 * 1000);
 }
@@ -472,6 +524,16 @@ void ch_m7322_reset(void *opaque)
         regs[0x200a28] = 0x00; regs[0x200a29] = 0xf1; /* E */
         regs[0x200a2c] = 0x00; regs[0x200a2d] = 0xf0; /* N */
     }
+    /* PM SAR ADC channels on this chip (RIU halfwords at 0x2900,
+     * then one channel every four bytes through 0x291c). An unpressed
+     * keypad input floats near full scale. U-Boot reads bits [9:2],
+     * so model idle inputs as 0x3fc rather than zero; zero falsely
+     * decodes as KEYPAD_FORCEUGRADE_KEY and wedges the USB upgrade
+     * "Ticking:" wait forever. */
+    for (unsigned i = 0; i < 8; i++) {
+        regs[0x2900 + 4 * i] = 0xfc;
+        regs[0x2901 + 4 * i] = 0x03;
+    }
 }
 /* SDK confirms SRAM base; capacity is an experimental configuration. */
 
@@ -668,12 +730,10 @@ static void ch_m7322_start(MachineState *ms)
         }
     }
     ch_m7322_ncpus = ncpu;
-    if (ncpu > 1) {
-        ch_m7322_kick_timer = timer_new_ns(QEMU_CLOCK_HOST,
-                                           ch_m7322_kick_cb, NULL);
-        timer_mod(ch_m7322_kick_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_HOST) + 50 * 1000 * 1000);
-    }
+    ch_m7322_kick_timer = timer_new_ns(QEMU_CLOCK_HOST,
+                                       ch_m7322_kick_cb, NULL);
+    timer_mod(ch_m7322_kick_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_HOST) + 50 * 1000 * 1000);
     /* MIU1 at 0xA0000000 (MSTAR_MIU1_BUS_BASE): second DRAM bank used
      * by SBoot for keybank/scratch buffers. The TV has 2 GiB total
      * (DRAM Channel 0 = 2048MB) split across both MIU blocks; the
@@ -711,6 +771,8 @@ static void ch_m7322_start(MachineState *ms)
     }
     /* SDK TX/LSR spacing agrees with the original MBoot trace. */
     ch_miu0_size = ms->ram_size;
+    ch_miu0_host = memory_region_get_ram_ptr(ms->ram);
+    ch_miu0_host_size = ms->ram_size;
     ch_mstar_devices(ms, 3);
     ch_xiu_init(ms);
     ch_timer_init(ms);
