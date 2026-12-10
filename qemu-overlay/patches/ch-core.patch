@@ -195,6 +195,57 @@ index 58919b6..3035c37 100644
  
  DEF_HELPER_2(get_r13_banked, i32, env, i32)
  DEF_HELPER_3(set_r13_banked, void, env, i32, i32)
+diff --git a/target/arm/tcg/cpu64.c b/target/arm/tcg/cpu64.c
+index 2963d75..57e12f3 100644
+--- a/target/arm/tcg/cpu64.c
++++ b/target/arm/tcg/cpu64.c
+@@ -201,11 +201,46 @@ static void cpu_max_get_l0gptsz(Object *obj, Visitor *v, const char *name,
+ static Property arm_cpu_lpa2_property =
+     DEFINE_PROP_BOOL("lpa2", ARMCPU, prop_lpa2, true);
+ 
++/*
++ * DSU (DynamicIQ Shared Unit) cluster registers.
++ *
++ * QEMU does not model the DSU, but real DynamIQ CPUs such as the
++ * Cortex-A55 implement these registers. Software that probes the DSU
++ * revision (e.g. TrustedFirmware-A errata checks) must not take an
++ * undefined-instruction exception here. CLUSTERIDR reports DSU r2p0,
++ * matching the r2p0 CPU stepping modelled by QEMU; the real revision
++ * on MStar silicon is unverified.
++ */
++static const ARMCPRegInfo cortex_a55_cp_reginfo[] = {
++    { .name = "CLUSTERCFR_EL1", .state = ARM_CP_STATE_AA64,
++      .opc0 = 3, .opc1 = 0, .crn = 15, .crm = 3, .opc2 = 0,
++      .access = PL1_R, .type = ARM_CP_CONST, .resetvalue = 0 },
++    { .name = "CLUSTERIDR_EL1", .state = ARM_CP_STATE_AA64,
++      .opc0 = 3, .opc1 = 0, .crn = 15, .crm = 3, .opc2 = 1,
++      .access = PL1_R, .type = ARM_CP_CONST, .resetvalue = 0x20 },
++    { .name = "CLUSTERREVIDR_EL1", .state = ARM_CP_STATE_AA64,
++      .opc0 = 3, .opc1 = 0, .crn = 15, .crm = 3, .opc2 = 2,
++      .access = PL1_R, .type = ARM_CP_CONST, .resetvalue = 0 },
++    { .name = "CLUSTERACTLR_EL1", .state = ARM_CP_STATE_AA64,
++      .opc0 = 3, .opc1 = 0, .crn = 15, .crm = 3, .opc2 = 3,
++      .access = PL1_RW, .type = ARM_CP_NOP },
++    { .name = "CLUSTERPWRCTLR_EL1", .state = ARM_CP_STATE_AA64,
++      .opc0 = 3, .opc1 = 0, .crn = 15, .crm = 3, .opc2 = 5,
++      .access = PL1_RW, .type = ARM_CP_NOP },
++    { .name = "CLUSTERPWRDN_EL1", .state = ARM_CP_STATE_AA64,
++      .opc0 = 3, .opc1 = 0, .crn = 15, .crm = 3, .opc2 = 6,
++      .access = PL1_RW, .type = ARM_CP_NOP },
++    { .name = "L2PDPWRCTLR_EL1", .state = ARM_CP_STATE_AA64,
++      .opc0 = 3, .opc1 = 0, .crn = 15, .crm = 7, .opc2 = 1,
++      .access = PL1_RW, .type = ARM_CP_NOP },
++};
++
+ static void aarch64_a55_initfn(Object *obj)
+ {
+     ARMCPU *cpu = ARM_CPU(obj);
+ 
+     cpu->dtb_compatible = "arm,cortex-a55";
++    define_arm_cp_regs(cpu, cortex_a55_cp_reginfo);
+     set_feature(&cpu->env, ARM_FEATURE_V8);
+     set_feature(&cpu->env, ARM_FEATURE_NEON);
+     set_feature(&cpu->env, ARM_FEATURE_GENERIC_TIMER);
 diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
 index 422445a..51e418c 100644
 --- a/target/arm/tcg/translate-a64.c
