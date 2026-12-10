@@ -1,28 +1,71 @@
 #include "ch_emulator.h"
+#include "target/arm/internals.h"
+#include "sysemu/tcg.h"
+
+void helper_rebuild_hflags_a64(CPUARMState *env, int el);
 
 static uint8_t *ch_sram_ptr;
 static uint64_t ch_sram_size = 64 * 1024;
 static uint8_t *ch_rsa_keybuf;
 static ARMCPU *ch_m7322_cpus[8];
 static unsigned ch_m7322_ncpus;
-static bool ch_m7322_secondaries_released;
-
-/* Secondary cores park on `b .` in MIU1 until BL31's magic doorbell
- * (0x1F206780) releases them into sboot. */
+/* Park stub kept for the legacy loader layout: if a secondary core is
+ * ever pointed at CH_M7322_PARK_ADDR it spins on `b .` in MIU1. With
+ * -smp N >= 2 SBoot itself parks secondaries via MPIDR + wfi instead. */
 #define CH_M7322_PARK_ADDR 0xAFFFF000ULL
 #define CH_M7322_SBOOT_ENTRY 0x1fc00000ULL
+/* SBoot parks secondaries at `wfi` (0x1fc000b0) after writing 0xff to
+ * SECOND_START_ADDR_LO; the halted PC reads as the following
+ * `ldr pc, =Bootram_SecondaryCore` at 0x1fc000b4. On real hardware the
+ * SGI wake is taken as an exception that lands the core in AArch64
+ * EL3 at Bootram_SecondaryCore (0x20100a80 in DRAM). Our GIC/exception
+ * path cannot reproduce that transition (the EL3 IRQ slots are `b .`),
+ * so perform the equivalent state switch directly: the stub then polls
+ * the MCT mailbox for {target_pc, 0xfac0|cpuid} itself. */
+#define CH_M7322_PARK_PC 0x1fc000b4ULL
+#define CH_M7322_SEC_STUB 0x20100a80ULL
+#define CH_M7322_SEC_SP 0x20103000ULL
 
-static void ch_m7322_release_secondaries(void)
+static void ch_m7322_kick_parked(void)
 {
-    if (ch_m7322_secondaries_released) {
+    /* The stub caches [0x20080000] (the MCT pointer) once at entry and
+     * then polls MCT+4 forever; entering before SBoot primary fills it
+     * leaves the core polling address 4. Wait until it is non-zero. */
+    uint32_t mct = 0;
+    address_space_rw(&address_space_memory, 0x20080000ULL,
+                     MEMTXATTRS_UNSPECIFIED, (uint8_t *)&mct, sizeof(mct),
+                     false);
+    if (mct == 0) {
         return;
     }
-    ch_m7322_secondaries_released = true;
-    for (unsigned i = 1; i < ch_m7322_ncpus; i++) {
-        if (ch_m7322_cpus[i]) {
-            cpu_set_pc(CPU(ch_m7322_cpus[i]), CH_M7322_SBOOT_ENTRY);
+    for (unsigned c = 1; c < ch_m7322_ncpus; c++) {
+        ARMCPU *cpu = ch_m7322_cpus[c];
+        /* Parked cores run AArch32: their PC lives in regs[15], not the
+         * AArch64 env->pc field. */
+        if (cpu && !cpu->env.aarch64 &&
+            (cpu->env.regs[15] & ~1ULL) == CH_M7322_PARK_PC) {
+            CPUARMState *env = &cpu->env;
+            aarch64_sync_32_to_64(env);
+            env->aarch64 = true;
+            pstate_write(env, PSTATE_DAIF | PSTATE_MODE_EL3h);
+            env->sp_el[3] = CH_M7322_SEC_SP;
+            aarch64_restore_sp(env, 3);
+            env->pc = CH_M7322_SEC_STUB;
+            if (tcg_enabled()) {
+                helper_rebuild_hflags_a64(env, 3);
+            }
+            cpu_interrupt(CPU(cpu), CPU_INTERRUPT_EXITTB);
         }
     }
+}
+
+static QEMUTimer *ch_m7322_kick_timer;
+
+static void ch_m7322_kick_cb(void *opaque)
+{
+    ch_m7322_kick_parked();
+    timer_mod(ch_m7322_kick_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_HOST) + 50 * 1000 * 1000);
 }
 
 static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
@@ -48,11 +91,11 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
     if (offset == 0x1d54 && size == 4 && value == 0xbabe) {
         value = 0xdead;
     }
-    /* BL31 "send magic" doorbell at 0x1F206780: eight magic words
-     * (0x8899, 0x6677, 0x4455, 0x2233, 0x11, 0xeeff, 0xccdd, 0xaabb).
-     * The final write wakes the parked secondary cores into sboot. */
-    if (offset == 0x20679c && value == 0xaabb) {
-        ch_m7322_release_secondaries();
+    ch_m7322_kick_parked();
+    if (offset >= 0x206780 && offset < 0x2067a0) {
+        qemu_log_mask(LOG_UNIMP, "ch-magic: write offset=0x%" HWADDR_PRIx
+                      " size=%u value=0x%" PRIx64 "\n",
+                      offset, size, value);
     }
     if (offset >= 0x72b8 && offset < 0x72d8) {
         qemu_log_mask(LOG_UNIMP, "ch-str: write offset=0x%" HWADDR_PRIx
@@ -449,13 +492,22 @@ static void ch_m7322_start(MachineState *ms)
         ncpu = ARRAY_SIZE(cpus);
     }
     for (unsigned i = 0; i < ncpu; i++) {
-        cpus[i] = ch_cpu_ram_at(ms, 0x20000000ULL);
+        /* SBoot routes cores via MPIDR bits [9:8]: cpuN gets affinity
+         * level 1 = N so secondaries take Boot_SecondaryCore and park in
+         * wfi instead of racing the primary init. */
+        cpus[i] = ch_cpu_ram_at(ms, 0x20000000ULL, (int64_t)i << 8);
         ch_m7322_cpus[i] = cpus[i];
         if (i == 0) {
             ch_m7322_boot_cpu = cpus[i];
         }
     }
     ch_m7322_ncpus = ncpu;
+    if (ncpu > 1) {
+        ch_m7322_kick_timer = timer_new_ns(QEMU_CLOCK_HOST,
+                                           ch_m7322_kick_cb, NULL);
+        timer_mod(ch_m7322_kick_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_HOST) + 50 * 1000 * 1000);
+    }
     /* MIU1 at 0xA0000000 (MSTAR_MIU1_BUS_BASE): second DRAM channel used
      * by SBoot for keybank/scratch buffers. Provisioned as separate RAM;
      * exact size/channel split is unverified. */

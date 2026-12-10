@@ -118,7 +118,7 @@ extern uint8_t ch_rpmb_auto_key[32];
 extern bool ch_rpmb_auto_key_valid;
 
 /* Machine helpers (ch_emulator.c). */
-ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base);
+ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base, int64_t mpidr);
 void ch_cpu_ram_init(MachineState *ms);
 void ch_emulator_init(MachineState *ms);
 void ch_emulator32_machine_init(MachineClass *mc);

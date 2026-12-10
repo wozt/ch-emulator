@@ -65,13 +65,10 @@ args="-M ch-emulator-m7322 -accel tcg -m $QEMU_MEM -smp $SMP \
     -device loader,file=$SBOOT_BIN,addr=0x1fc00000,force-raw=on"
 i=0
 while [ "$i" -lt "$SMP" ]; do
-    if [ "$i" -eq 0 ]; then
-        cpu_addr=0x1fc00000
-    else
-        # Secondary cores park on `b .` in MIU1 until BL31's magic
-        # doorbell releases them into sboot (avoids init races).
-        cpu_addr=0xAFFFF000
-    fi
+    # Every core enters SBoot at the same address: boot.S checks
+    # MPIDR bits [9:8] and routes secondaries to Boot_SecondaryCore,
+    # which parks them in wfi until the secure monitor releases them.
+    cpu_addr=0x1fc00000
     args="$args -device loader,addr=$cpu_addr,cpu-num=$i"
     i=$((i + 1))
 done

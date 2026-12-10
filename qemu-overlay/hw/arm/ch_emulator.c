@@ -9,7 +9,7 @@
 
 static bool ch_ram_mapped;
 
-ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base)
+ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base, int64_t mpidr)
 {
     Object *cpu;
     MemoryRegion *sysmem = get_system_memory();
@@ -28,6 +28,9 @@ ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base)
         ch_ram_mapped = true;
     }
     cpu = object_new(ms->cpu_type);
+    if (mpidr >= 0) {
+        object_property_set_int(cpu, "mp-affinity", mpidr, &error_fatal);
+    }
     object_property_set_link(cpu, "memory", OBJECT(sysmem), &error_fatal);
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);
     object_unref(cpu);
@@ -36,7 +39,7 @@ ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base)
 
 void ch_cpu_ram_init(MachineState *ms)
 {
-    ch_cpu_ram_at(ms, CH_RAM_BASE);
+    ch_cpu_ram_at(ms, CH_RAM_BASE, -1);
 }
 
 void ch_emulator_init(MachineState *ms)

@@ -1,3 +1,13 @@
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 490234b..806843d 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -72,4 +72,5 @@ system_ss.add(when: 'CONFIG_SX1', if_true: files('omap_sx1.c'))
+ system_ss.add(when: 'CONFIG_VERSATILE', if_true: files('versatilepb.c'))
+ system_ss.add(when: 'CONFIG_VEXPRESS', if_true: files('vexpress.c'))
+ 
++arm_ss.add(when: 'CONFIG_PL011', if_true: files('ch_emulator.c', 'ch_fcie.c', 'ch_crypto.c', 'ch_xiu.c', 'ch_timer.c', 'ch_m7322.c'))
+ hw_arch += {'arm': arm_ss}
 diff --git a/system/memory.c b/system/memory.c
 index 85f6834..d625881 100644
 --- a/system/memory.c
@@ -37,10 +47,10 @@ index 85f6834..d625881 100644
      }
  
 diff --git a/target/arm/helper.c b/target/arm/helper.c
-index 6787018..5ad638f 100644
+index 6787018..6fb020f 100644
 --- a/target/arm/helper.c
 +++ b/target/arm/helper.c
-@@ -11628,6 +11628,45 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
+@@ -11628,6 +11628,50 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
          }
          break;
      case EXCP_SMC:
@@ -49,7 +59,12 @@ index 6787018..5ad638f 100644
 +         * behind the vector, so emulate the monitor's tail jump.
 +         * PSCI function ids live in r0 (0x84xxxxxx/0xC4xxxxxx) — leave
 +         * those to the normal path. */
-+        if (cs->exception_index == EXCP_SMC && env->regs[1] &&
++        /* Only the initial handoff carries r1 = armfw image entry
++         * (0x5e801000 range). Runtime SMCs pass function args in r1-r3
++         * and must take the normal EL3 vector path so BL31's own SMC
++         * handler sees them. */
++        if (cs->exception_index == EXCP_SMC && env->regs[1] >= 0x5e801000 &&
++            env->regs[1] < 0x5e820000 &&
 +            (env->regs[0] & 0xFF000000) != 0x84000000 &&
 +            (env->regs[0] & 0xFF000000) != 0xC4000000) {
 +            qemu_log_mask(LOG_UNIMP,
@@ -86,7 +101,7 @@ index 6787018..5ad638f 100644
          new_mode = ARM_CPU_MODE_MON;
          addr = 0x08;
          mask = CPSR_A | CPSR_I | CPSR_F;
-@@ -12602,6 +12641,25 @@ static inline uint8_t do_usad(uint8_t a, uint8_t b)
+@@ -12602,6 +12646,25 @@ static inline uint8_t do_usad(uint8_t a, uint8_t b)
      }
  }
  
@@ -126,10 +141,10 @@ index 58919b6..3035c37 100644
  DEF_HELPER_2(get_r13_banked, i32, env, i32)
  DEF_HELPER_3(set_r13_banked, void, env, i32, i32)
 diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
-index 422445a..4a1bc76 100644
+index 422445a..60ae4f3 100644
 --- a/target/arm/tcg/translate-a64.c
 +++ b/target/arm/tcg/translate-a64.c
-@@ -2303,6 +2303,70 @@ static void handle_sys(DisasContext *s, bool isread,
+@@ -2303,6 +2303,80 @@ static void handle_sys(DisasContext *s, bool isread,
          qemu_log_mask(LOG_UNIMP, "%s access to unsupported AArch64 "
                        "system register op0:%d op1:%d crn:%d crm:%d op2:%d\n",
                        isread ? "read" : "write", op0, op1, crn, crm, op2);
@@ -194,6 +209,16 @@ index 422445a..4a1bc76 100644
 +                TCGv_i64 clean_addr = tcg_temp_new_i64();
 +                tcg_gen_mov_i64(clean_addr, tcg_rt);
 +                gen_helper_dc_zva(tcg_env, clean_addr);
++            }
++            return;
++        }
++        /* ch-emulator: MDCR_EL3 (S3_0_C1_C3_1) — monitor debug enable.
++         * armfw clears it on every secondary entry; the AArch32-only CPU
++         * model has no debug architecture, so model it as present+clear. */
++        if (op0 == 3 && op1 == 0 && crn == 1 && crm == 3 && op2 == 1) {
++            if (isread) {
++                tcg_rt = cpu_reg(s, rt);
++                tcg_gen_movi_i64(tcg_rt, 0);
 +            }
 +            return;
 +        }
