@@ -9,6 +9,7 @@ import re
 import socket
 import sys
 import time
+from datetime import datetime
 
 
 def color_enabled(out):
@@ -54,11 +55,12 @@ def main():
     def emit(raw):
         nonlocal last_emit
         now = time.monotonic()
-        elapsed = now - start
         gap = now - last_emit
         last_emit = now
         text = raw.rstrip(b"\r").decode("utf-8", "replace")
-        prefix = f"[+{elapsed:10.3f}s]"
+        now_dt = datetime.now()
+        stamp = now_dt.strftime("%d/%m/%y %H:%M:%S:") + f"{now_dt.microsecond // 10000:02d}"
+        prefix = f"[{stamp}]"
         gap_note = f" gap={gap:.3f}s" if gap >= 0.250 else ""
         line = f"{prefix}{gap_note} {text}\n"
         if use_color:
