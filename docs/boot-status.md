@@ -180,3 +180,31 @@ the 1 GiB guest RAM matches the board configuration; the TV only exposes
 
 Booting Linux (`boot`) is the next milestone after the secure path;
 the KL partition is ciphertext and may require the secure decrypt path.
+
+## BL31 SMP secondary-release deadlock — root cause (2025-12-10)
+
+Secondary cores deadlock after `ramlog_init` waiting for a release that never
+completes. Fully reverse-engineered protocol:
+
+- Mailbox `MCT` at `0x2010396c` (pointer in `[0x20080000]`), layout
+  `{target_pc @+0 = 0x5e801c10, id @+4 = 0xfac0|cpuid}`.
+- The **primary CPU correctly writes `0xfac0|cpuid` to `MCT+4`** (verified:
+  `MCT+4` holds `0xfac1` and persists) and does `sev`, then waits for an
+  acknowledge before releasing the next core. This is a strict sequential
+  one-at-a-time release.
+- `Bootram_SecondaryCore` (`0x20100a80`) is meant to poll `MCT+4` and jump to
+  `MCT+0` when its own id appears. But the kicked cores end up instead in a
+  hardcoded BL31 wait loop at `0x5e802364` polling **`0x5e81f244`** (wfe; `dc
+  civac`; `ldr [x20,#4]`; cmp `0xfac0|cpuid`; b.ne). That is a *different*
+  address from `MCT+4` (`0x20103970`), so nothing they poll is ever written.
+
+The mismatch is the bug: the primary writes the release at `0x20103970` while
+the cores spin on `0x5e81f244`. The correct emulation fix is a **bidirectional
+bridge**:
+  - forward: copy `MCT+4` (`0x20103970`) -> `0x5e81f244` (deliver the id)
+  - backward: when a core consumes it by clearing `[0x5e81f240]` (its ack),
+    mirror that clear to `MCT+0` (`0x2010396c`) so the primary sees the ack
+    and proceeds to release the next core.
+A forward-only write is insufficient (no ack path) and writing the id directly
+races the primary's own writes (`Can't Booting CPU 0` error). Behaviour is
+timing-dependent/flaky (sometimes the chain reaches `<< MStar >>#`).
