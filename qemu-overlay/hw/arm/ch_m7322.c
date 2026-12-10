@@ -83,8 +83,13 @@ static QEMUTimer *ch_m7322_kick_timer;
 #define CH_GIC_IRQ_NFIE     37
 /* QEMU's first external GIC input pin is architectural SPI 32. */
 #define CH_FCIE_GIC_INPUT   (CH_GIC_IRQ_NFIE - GIC_INTERNAL)
+/* The stock M7322 SDIO driver requests Linux IRQ 91. With the vendor
+ * one-to-one SPI mapping this is architectural SPI 91, hence QEMU input
+ * pin 91 - 32. */
+#define CH_SDIO_GIC_INPUT   (91 - GIC_INTERNAL)
 
 static qemu_irq ch_fcie_irq;
+static qemu_irq ch_sdio_irq;
 
 static uint32_t ch_ldw(uint64_t addr)
 {
@@ -260,6 +265,7 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
     uint16_t old_int_exp = ch_fcie_reg(regs, CH_RSA_INT_EXP);
     uint16_t old_clk_ctrl = ch_fcie_reg(regs, CH_CLK_MEAS_CTRL);
     uint16_t old_sdio_event = ch_fcie_reg(regs, 0x241e00);
+    uint16_t old_sdio_ctrl = ch_fcie_reg(regs, 0x241e30);
 
     /* STR presence ping at 0x1F001D54: firmware writes 0xbabe and polls for
      * the 0xdead acknowledgement normally produced by the secure agent.
@@ -329,6 +335,30 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         uint16_t now = old_sdio_event & ~clr;
         regs[0x241e00] = now;
         regs[0x241e00 + 1] = now >> 8;
+    }
+    /* Empty SDIO slot command completion. The M7322's Wi-Fi is a USB
+     * RTL8761BU dongle and the internal SDIO host has no card. Hardware
+     * still completes host-controller commands: with no card responding,
+     * the command-end event bit appears and the response-timeout bit is
+     * set in SD_STATUS. Without that status the driver mistakes zeroed
+     * response bytes for a real card and repeats initialization for
+     * hundreds of guest seconds. The job-start bit is self-clearing. */
+    if (offset <= 0x241e30 && offset + size > 0x241e30) {
+        uint16_t ctrl = ch_fcie_reg(regs, 0x241e30);
+        if (!(old_sdio_ctrl & 0x40) && (ctrl & 0x40)) {
+            uint16_t status = ch_fcie_reg(regs, 0x241e34) | 0x08;
+            uint16_t event = ch_fcie_reg(regs, 0x241e00) | 0x02;
+            regs[0x241e34] = status;
+            regs[0x241e34 + 1] = status >> 8;
+            regs[0x241e00] = event;
+            regs[0x241e00 + 1] = event >> 8;
+            ctrl &= ~0x40;
+            regs[0x241e30] = ctrl;
+            regs[0x241e30 + 1] = ctrl >> 8;
+            if ((ch_fcie_reg(regs, 0x241e04) & 0x02) && ch_sdio_irq) {
+                qemu_irq_pulse(ch_sdio_irq);
+            }
+        }
     }
     /* M7322 DVFS analog-misc LPF handshake. MHalDvfsCpuClockAdjustment()
      * writes reg_lpf_enable at (0x110c00 + 0xa8) << 1 = 0x221950 and then
@@ -884,6 +914,7 @@ static void ch_m7322_start(MachineState *ms)
     sysbus_mmio_map(bus, 0, 0x16001000ULL);
     sysbus_mmio_map(bus, 1, 0x16002000ULL);
     ch_fcie_irq = qdev_get_gpio_in(gic, CH_FCIE_GIC_INPUT);
+    ch_sdio_irq = qdev_get_gpio_in(gic, CH_SDIO_GIC_INPUT);
 
     /* The M7322 kernel still probes a legacy ARM SCU-compatible block at
      * physical 0x16004000 through its static PERI mapping (virtual
