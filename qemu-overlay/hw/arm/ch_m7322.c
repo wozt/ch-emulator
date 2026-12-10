@@ -91,6 +91,33 @@ static QEMUTimer *ch_m7322_kick_timer;
 static qemu_irq ch_fcie_irq;
 static qemu_irq ch_sdio_irq;
 
+/* M7322 XC 2DMenuLoad client busy/start registers, in the kernel driver's
+ * 32-bit spread-register numbering. The physical RIU byte offset is twice
+ * this number. Client 16 uses bank 0x1f; clients 17 and up use the packed
+ * 0x3exx client array. */
+static const uint32_t ch_xc_mload_status_regs[] = {
+    0x131f04,
+    0x133e66, 0x133e6a, 0x133e6e, 0x133e72, 0x133e76,
+    0x133e82, 0x133e86, 0x133e8a, 0x133e8e, 0x133e92, 0x133e96,
+    0x133ea2, 0x133ea6, 0x133eaa, 0x133eae, 0x133eb2, 0x133eb6,
+    0x133ec2, 0x133ec6, 0x133eca, 0x133ece, 0x133ed2, 0x133ed6,
+    0x133ee2, 0x133ee6, 0x133eea, 0x133eee, 0x133ef2, 0x133ef6,
+};
+
+static bool ch_is_xc_mload_status_addr(hwaddr offset)
+{
+    hwaddr reg = offset / 2;
+    if (offset & 1) {
+        return false;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(ch_xc_mload_status_regs); i++) {
+        if (reg == ch_xc_mload_status_regs[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint32_t ch_ldw(uint64_t addr)
 {
     uint32_t v = 0;
@@ -335,6 +362,19 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         uint16_t now = old_sdio_event & ~clr;
         regs[0x241e00] = now;
         regs[0x241e00 + 1] = now >> 8;
+    }
+    /* XC 2DMenuLoad completion. KHal_XC_MLoad_set_on_off() starts a
+     * client by setting bit15 of its status/control register; hardware
+     * clears the same bit when the command-list transfer is complete.
+     * Model the transfer synchronously at the register interface. The
+     * command-list DMA writeback itself is not implemented yet, but this
+     * preserves the architected busy/done handshake instead of leaving
+     * every client permanently busy. */
+    if (size == 2 && ch_is_xc_mload_status_addr(offset) &&
+        (ch_fcie_reg(regs, offset) & 0x8000)) {
+        uint16_t done = ch_fcie_reg(regs, offset) & ~0x8000;
+        regs[offset] = done;
+        regs[offset + 1] = done >> 8;
     }
     /* Empty SDIO slot command completion. The M7322's Wi-Fi is a USB
      * RTL8761BU dongle and the internal SDIO host has no card. Hardware
