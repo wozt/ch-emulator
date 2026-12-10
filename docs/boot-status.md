@@ -167,7 +167,7 @@ with `mov r0, #0; bx lr` (`e3a00000 e12fff1e`). This is a runtime-only
 operator patch; it does not modify the eMMC image and is lost on reboot.
 
 The emulator reproduces the effect of that workaround. When
-`CH_PATCH_AUTH=1` (the default in `tools/sboot.sh`; set `PATCH_AUTH=0` to
+`CH_PATCH_AUTH=1` (the default in `tools/start.sh`; set `PATCH_AUTH=0` to
 disable), QEMU scans the relocated U-Boot window below `0x24c00000` for the
 known prologue bytes (`e59fc3f0 e92d4ef0`) and patches them once in DRAM at
 `0x24c4a71c`. The patch is applied as soon as the relocated image appears so
@@ -290,7 +290,7 @@ A first native QEMU display pipeline is now implemented in
 `qemu-overlay/hw/arm/ch_display.c`: the machine creates a `QemuConsole`, scans
 the direct GOP/GWIN banks in the RIU backing store, reads enabled framebuffers
 from guest memory and composites them into a `DisplaySurface`.
-`DISPLAY_BACKEND=sdl` or `gtk` in `tools/sboot.sh` opens the corresponding
+`DISPLAY_BACKEND=sdl` or `gtk` in `tools/start.sh` opens the corresponding
 native window while preserving the existing UART setup; the default remains
 `-display none`.
 
@@ -320,3 +320,39 @@ GOP2G/GWIN0, exits the bootlogo path, and reaches the next independent boot
 milestone (`do_BootKL` / kernel image loading). This is a major display-chain
 breakthrough, though final on-screen validation of colour and composition is
 validated: a headless QEMU screendump shows the white CHiQ logo on black with the same dominant-pixel counts as the reference JPEG. No firmware-derived screenshot is committed.
+
+## Stock kernel reaches userspace (2025-12-10)
+
+The post-bootlogo `do_BootKL` failure is resolved for the stock encrypted
+kernel path. The FCIE model now understands the v5 ADMA descriptor format,
+translates MIU-relative scatter-gather addresses, serves CMD8/EXT_CSD and
+CMD17/CMD18 data into guest memory, and keeps volatile copy-on-write sectors
+for CMD24/CMD25 writes. The backing eMMC image remains read-only across QEMU
+runs; writes are visible only until QEMU exits. This matches the current test
+requirement while avoiding accidental modification of the reference image.
+
+Several exact M7322 hardware handshakes were required after the kernel
+started:
+
+- the architected timers are now wired to the correct per-CPU GIC inputs;
+- the AArch32 `DBGDIDR` identification used by the vendor kernel is exposed;
+- the CA55 frequency-measurement unit reports a completed reference count;
+- the global timer block used by `chip_clocksource_init` is present;
+- the SDIO/FCIE reset sequencer at RIU `0x241efc` completes its busy bits;
+- the SDIO `MIE_EVENT` register at `0x241e00` is write-one-to-clear;
+- the DVFS analog-misc LPF sequencer reports `reg_lpf_low2high_done` at
+  `(0x110c00 + 0xba) << 1 = 0x221974` after `reg_lpf_enable` is written.
+
+With those pieces the stock kernel mounts enough of the vendor rootfs to run
+`/etc/init.d/rcS`, create the mmcblk partition devices, load the service
+manifests, start `svcmgr`, and enter the system/DirectFB initialization
+sequence. This is no longer merely kernel initialization: stock userspace is
+executing.
+
+The remaining slow scan is the empty SDIO/MMC1 slot repeatedly reporting
+`error -22 whilst initialising SDIO/MMC card`; it delays boot by hundreds of
+guest seconds but does not prevent userspace from starting. The current
+display-system frontier is `KDrv_XC_2DMLoad_CheckStatus ... mload timeout`
+while the stock services initialize XC/DirectFB. TEEC/HDCP trusted-application
+session failures are also visible; they may be expected for missing secure
+content keys and need separate validation against the real television.

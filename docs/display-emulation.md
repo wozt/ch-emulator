@@ -79,14 +79,14 @@ memory tracking is the intended replacement.
 Historical headless mode:
 
 ```sh
-./tools/sboot.sh
+./tools/start.sh
 ```
 
 Native SDL or GTK windows:
 
 ```sh
-DISPLAY_BACKEND=sdl ./tools/sboot.sh
-DISPLAY_BACKEND=gtk ./tools/sboot.sh
+DISPLAY_BACKEND=sdl ./tools/start.sh
+DISPLAY_BACKEND=gtk ./tools/start.sh
 ```
 
 The serial configuration is unchanged: use the terminal by default or set

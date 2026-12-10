@@ -74,6 +74,17 @@ static QEMUTimer *ch_m7322_kick_timer;
 #define CH_BL31_WAIT_TARGET 0x5e81f240ULL
 #define CH_BL31_WAIT_FLAG   0x5e81f244ULL
 #define CH_MCTPTR_ADDR      0x20080000ULL
+/* GIC-400 configuration inferred from the exact M7322 vendor kernel:
+ * MSTAR_CHIP_INT_END is 256 and the highest documented MStar SPI is 255.
+ * QEMU num-irq includes the 32 internal SGI/PPI lines. */
+#define CH_GIC_NUM_IRQ      256
+/* Exact M7322 vendor kernel configuration: CONFIG_MP_PLATFORM_INT_1_to_1_SPI
+ * makes MSTAR_IRQ_BASE 32, and E_IRQ_NFIE is E_IRQL_START + 5. */
+#define CH_GIC_IRQ_NFIE     37
+/* QEMU's first external GIC input pin is architectural SPI 32. */
+#define CH_FCIE_GIC_INPUT   (CH_GIC_IRQ_NFIE - GIC_INTERNAL)
+
+static qemu_irq ch_fcie_irq;
 
 static uint32_t ch_ldw(uint64_t addr)
 {
@@ -211,6 +222,24 @@ static void ch_m7322_kick_cb(void *opaque)
               qemu_clock_get_ns(QEMU_CLOCK_HOST) + 50 * 1000 * 1000);
 }
 
+static uint16_t ch_fcie_events(const uint8_t *regs)
+{
+    return regs[CH_FCIE_EVENT] | ((uint16_t)regs[CH_FCIE_EVENT + 1] << 8);
+}
+
+static uint16_t ch_fcie_int_enable(const uint8_t *regs)
+{
+    return regs[CH_FCIE_INT_EN] | ((uint16_t)regs[CH_FCIE_INT_EN + 1] << 8);
+}
+
+static void ch_fcie_update_irq(uint8_t *regs)
+{
+    if (ch_fcie_irq) {
+        qemu_set_irq(ch_fcie_irq,
+                     !!(ch_fcie_events(regs) & ch_fcie_int_enable(regs)));
+    }
+}
+
 static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                               unsigned size)
 {
@@ -229,6 +258,8 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
     uint16_t old_sha_ctrl = ch_fcie_reg(regs, CH_SHA_CTRL);
     uint16_t old_rsa_ctrl = ch_fcie_reg(regs, CH_RSA_CTRL);
     uint16_t old_int_exp = ch_fcie_reg(regs, CH_RSA_INT_EXP);
+    uint16_t old_clk_ctrl = ch_fcie_reg(regs, CH_CLK_MEAS_CTRL);
+    uint16_t old_sdio_event = ch_fcie_reg(regs, 0x241e00);
 
     /* STR presence ping at 0x1F001D54: firmware writes 0xbabe and polls for
      * the 0xdead acknowledgement normally produced by the secure agent.
@@ -256,6 +287,65 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                       (unsigned long long)value);
     }
     ch_riu_state_write(opaque, offset, value, size);
+    /* CA55 clock-frequency measurement unit in the MCU/ARM clockgen bank.
+     * Linux clears bit0 then starts a measurement by setting it; hardware
+     * sets bit1 when the frequency counter is valid. The exact CPU clock is
+     * board/PLL dependent; use a 1 GHz reference count until the real PLL
+     * straps are characterized. */
+    if (offset <= CH_CLK_MEAS_CTRL && offset + size > CH_CLK_MEAS_CTRL) {
+        uint16_t now = ch_fcie_reg(regs, CH_CLK_MEAS_CTRL);
+        if (!(now & 1)) {
+            now &= ~2;
+            regs[CH_CLK_MEAS_COUNT] = 0;
+            regs[CH_CLK_MEAS_COUNT + 1] = 0;
+        } else if (!(old_clk_ctrl & 1)) {
+            now |= 2;
+            regs[CH_CLK_MEAS_COUNT] = 0x58; /* 5208 * 16000 / 83333 ~= 1000 */
+            regs[CH_CLK_MEAS_COUNT + 1] = 0x14;
+        }
+        regs[CH_CLK_MEAS_CTRL] = now;
+        regs[CH_CLK_MEAS_CTRL + 1] = now >> 8;
+    }
+    /* SDIO/FCIE1 reset handshake at RIU 0x241efc. The Linux SDIO probe
+     * clears bit0 and waits for bits1-3 to become set, then sets bit0 and
+     * waits for those busy bits to clear. The card slot itself is absent,
+     * but the reset sequencer is part of the host controller and still has
+     * to complete; otherwise the vendor driver deliberately spins forever. */
+    if (offset <= 0x241efc && offset + size > 0x241efc) {
+        uint16_t rst = ch_fcie_reg(regs, 0x241efc);
+        if (rst & 1) {
+            rst &= ~0x0e;
+        } else {
+            rst |= 0x0e;
+        }
+        regs[0x241efc] = rst;
+        regs[0x241efc + 1] = rst >> 8;
+    }
+    /* SDIO MIE_EVENT is write-one-to-clear. HalSdio_Platform_ClearEvent()
+     * writes the pending mask back and polls until those bits disappear; a
+     * plain RW register would instead set them forever. */
+    if (offset <= 0x241e00 && offset + size > 0x241e00) {
+        uint16_t clr = (uint16_t)value;
+        uint16_t now = old_sdio_event & ~clr;
+        regs[0x241e00] = now;
+        regs[0x241e00 + 1] = now >> 8;
+    }
+    /* M7322 DVFS analog-misc LPF handshake. MHalDvfsCpuClockAdjustment()
+     * writes reg_lpf_enable at (0x110c00 + 0xa8) << 1 = 0x221950 and then
+     * spins until reg_lpf_low2high_done bit0 appears at 0x221974. The PLL
+     * sequencer is not simulated cycle-by-cycle; once enabled, report the
+     * frequency transition as completed. */
+    if (offset <= 0x221950 && offset + size > 0x221950) {
+        uint16_t lpf = ch_fcie_reg(regs, 0x221950);
+        uint16_t done = ch_fcie_reg(regs, 0x221974);
+        if (lpf & 1) {
+            done |= 1;
+        } else {
+            done &= ~1;
+        }
+        regs[0x221974] = done;
+        regs[0x221974 + 1] = done >> 8;
+    }
     ch_jpeg_write(opaque, offset, value, size);
     ch_ge_write(opaque, offset, value, size);
     if (offset < CH_RSA_STAT + 2 && offset + size > CH_RSA_STAT) {
@@ -388,10 +478,20 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         qemu_log_mask(LOG_UNIMP, "ch-fcie: reset=0x%02x\n",
                       regs[CH_FCIE_RST]);
     }
+    /* BIT_BUSY_DET_ON (FCIE_SD_CTRL bit8) arms the DAT0 busy detector.
+     * The synthetic card never asserts busy, so hardware would report the
+     * busy-end event as soon as detection completes even when no job is
+     * started. This event is required by the Linux driver's WaitD0High. */
+    if (offset <= CH_FCIE_CTRL + 1 && offset + size > CH_FCIE_CTRL &&
+        (ch_fcie_reg(regs, CH_FCIE_CTRL) & 0x0100) &&
+        (regs[CH_FCIE_RST] & 1)) {
+        regs[CH_FCIE_EVENT] |= 0x10;
+    }
     if (offset <= CH_FCIE_CTRL && offset + size > CH_FCIE_CTRL &&
         (regs[CH_FCIE_CTRL] & 0x40) && (regs[CH_FCIE_RST] & 1)) {
         ch_fcie_command(regs);
     }
+    ch_fcie_update_irq(regs);
     if (offset <= CH_MIU_FIRE && offset + size > CH_MIU_FIRE) {
         if (regs[CH_MIU_FIRE] & 1) {
             regs[CH_MIU_DONE + 1] |= 0x10;
@@ -518,6 +618,9 @@ const MemoryRegionOps ch_m7322_riu_ops = {
 void ch_m7322_reset(void *opaque)
 {
     uint8_t *regs = opaque;
+    if (ch_fcie_irq) {
+        qemu_set_irq(ch_fcie_irq, 0);
+    }
     ch_mstar_reset(opaque);
     ch_display_reset();
     ch_jpeg_reset();
@@ -535,6 +638,12 @@ void ch_m7322_reset(void *opaque)
         regs[0x200a28] = 0x00; regs[0x200a29] = 0xf1; /* E */
         regs[0x200a2c] = 0x00; regs[0x200a2d] = 0xf0; /* N */
     }
+    /* Clockgen reset straps: the M7322 application cluster is a CA55, so
+     * the vendor kernel takes the CA55 frequency-measurement path. */
+    regs[CH_CLK_TYPE_CA55] = 1;
+    regs[CH_CLK_MEAS_COUNT] = 0x58;
+    regs[CH_CLK_MEAS_COUNT + 1] = 0x14;
+
     /* PM SAR ADC channels on this chip (RIU halfwords at 0x2900,
      * then one channel every four bytes through 0x291c). An unpressed
      * keypad input floats near full scale. U-Boot reads bits [9:2],
@@ -763,22 +872,78 @@ static void ch_m7322_start(MachineState *ms)
     DeviceState *gic = qdev_new(TYPE_ARM_GIC);
     SysBusDevice *bus = SYS_BUS_DEVICE(gic);
 
-    /* Stock DTB uses GICv2. The firmware programs ISENABLER/ICENABLER
-     * words past index 7 (byte offsets 0x120/0x1a0), i.e. IRQ lines
-     * >= 256, so 256 lines is not enough; the GIC-400 tops out at
-     * 512. Use that or the distributor reports Bad offset and the
-     * interrupt enables silently no-op. */
+    /* Stock DTB uses GICv2. The exact M7322 vendor interrupt header
+     * bounds the platform at MSTAR_CHIP_INT_END=256; expose 256 total
+     * interrupt IDs rather than a maximal 512-line GIC-400. Besides being
+     * the closer hardware model, this avoids the vendor kernel legacy
+     * irqdomain probing hundreds of non-existent high IRQs. */
     qdev_prop_set_uint32(gic, "revision", 2);
     qdev_prop_set_uint32(gic, "num-cpu", ncpu);
-    qdev_prop_set_uint32(gic, "num-irq", 512);
+    qdev_prop_set_uint32(gic, "num-irq", CH_GIC_NUM_IRQ);
     sysbus_realize_and_unref(bus, &error_fatal);
     sysbus_mmio_map(bus, 0, 0x16001000ULL);
     sysbus_mmio_map(bus, 1, 0x16002000ULL);
+    ch_fcie_irq = qdev_get_gpio_in(gic, CH_FCIE_GIC_INPUT);
+
+    /* The M7322 kernel still probes a legacy ARM SCU-compatible block at
+     * physical 0x16004000 through its static PERI mapping (virtual
+     * 0xfd404000). Although the Cortex-A55 cluster does not use an A9 SCU
+     * for coherency, the board exposes the small identification/control
+     * register interface expected by the vendor SMP setup code. */
+    DeviceState *scu = qdev_new(TYPE_A9_SCU);
+    qdev_prop_set_uint32(scu, "num-cpu", ncpu);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(scu), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(scu), 0, 0x16004000ULL);
+
+    /* MStar keeps Cortex-A9-compatible timer blocks in the legacy MPIC
+     * aperture even though the application cores are Cortex-A55. The
+     * vendor kernel uses the global timer at 0x16000200 as its
+     * free-running clocksource and probes the private timer/watchdog
+     * aperture at 0x16000600 through smp_twd. QEMU already models both
+     * register interfaces; instantiate them independently rather than
+     * using the monolithic Cortex-A9 private peripheral, whose fixed
+     * layout conflicts with this chip's unusual GIC/SCU placement. */
+    DeviceState *gtimer = qdev_new(TYPE_A9_GTIMER);
+    qdev_prop_set_uint32(gtimer, "num-cpu", ncpu);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(gtimer), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(gtimer), 0, 0x16000200ULL);
+
+    DeviceState *mptimer = qdev_new(TYPE_ARM_MPTIMER);
+    qdev_prop_set_uint32(mptimer, "num-cpu", ncpu);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(mptimer), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(mptimer), 0, 0x16000600ULL);
+
     for (unsigned i = 0; i < ncpu; i++) {
-        sysbus_connect_irq(bus, 0, qdev_get_gpio_in(DEVICE(cpus[i]),
-                                                   ARM_CPU_IRQ));
-        sysbus_connect_irq(bus, 1, qdev_get_gpio_in(DEVICE(cpus[i]),
-                                                   ARM_CPU_FIQ));
+        DeviceState *cpudev = DEVICE(cpus[i]);
+        /* num-irq includes the 32 internal SGI/PPI lines. QEMU numbers the
+         * GIC input pins after the SPI inputs, then per-core PPI blocks. */
+        int ppibase = (CH_GIC_NUM_IRQ - GIC_INTERNAL) +
+                            i * GIC_INTERNAL + 16;
+        /* PPI numbers within the per-core block: hypervisor 26, virtual 27,
+         * secure physical 29 and non-secure physical 30 architected timers. */
+        const int timer_irq[] = {
+            [GTIMER_PHYS] = 14,
+            [GTIMER_VIRT] = 11,
+            [GTIMER_HYP] = 10,
+            [GTIMER_SEC] = 13,
+        };
+
+        for (unsigned irq = 0; irq < ARRAY_SIZE(timer_irq); irq++) {
+            qdev_connect_gpio_out(cpudev, irq,
+                                  qdev_get_gpio_in(gic,
+                                                   ppibase + timer_irq[irq]));
+        }
+        /* Legacy A9-compatible timers use the architectural Cortex-A9 PPI
+         * assignments: global timer 27 and private timer 29. They are
+         * compatibility blocks, distinct from the Cortex-A55 architected
+         * timers connected above. */
+        sysbus_connect_irq(SYS_BUS_DEVICE(gtimer), i,
+                           qdev_get_gpio_in(gic, ppibase + 11));
+        sysbus_connect_irq(SYS_BUS_DEVICE(mptimer), i,
+                           qdev_get_gpio_in(gic, ppibase + 13));
+        sysbus_connect_irq(bus, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+        sysbus_connect_irq(bus, i + ncpu,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
     }
     /* SDK TX/LSR spacing agrees with the original MBoot trace. */
     ch_miu0_size = ms->ram_size;

@@ -2,13 +2,13 @@
 # Boot the real SBoot payload (sboot.bin extracted at boot0.bin+0xE000)
 # on the ch-emulator-m7322 machine, against the real eMMC image.
 #
-# Usage: tools/sboot.sh [extra qemu args...]   (Ctrl+C to quit)
+# Usage: tools/start.sh [extra qemu args...]   (Ctrl+C to quit)
 #
 # Env overrides:
 #   SBOOT_BIN       payload file            (default: firmware/sboot.bin,
 #                   = boot0.bin[0xE000:0x20000+0xE000], regenerated from
 #                   mmcblk0boot0.bin if lost)
-#   EMMC_IMAGE      user-area image         (default: firmware/emmc-test.img)
+#   EMMC_IMAGE      user-area image         (default: firmware/emmc-stock.img)
 #   EMMC_BOOT0/1    boot partition images   (default: chiqtvhack backup)
 #   SRAM_RSA_KEY    real mask-ROM SRAM key dump (default:
 #                   firmware/sram-rsa-key.bin; empty = derive from EMMC_BOOT0)
@@ -40,7 +40,7 @@ QEMU=$ROOT/build/qemu/qemu-system-aarch64
 CHIQ=${CHIQTVHACK:-$HOME/dev/chiqtvhack}
 
 SBOOT_BIN=${SBOOT_BIN:-$ROOT/firmware/sboot.bin}
-EMMC_IMAGE=${EMMC_IMAGE:-$CHIQ/backup_02_12_2026/mmcblk0_full_20261203.img}
+EMMC_IMAGE=${EMMC_IMAGE:-$ROOT/firmware/emmc-stock.img}
 EMMC_BOOT0=${EMMC_BOOT0:-$CHIQ/backup_02_12_2026/mmcblk0boot0.bin}
 EMMC_BOOT1=${EMMC_BOOT1:-$CHIQ/backup_02_12_2026/mmcblk0boot1.bin}
 SEED_TEE=${SEED_TEE:-$ROOT/firmware/efuse-seed-tee.bin}

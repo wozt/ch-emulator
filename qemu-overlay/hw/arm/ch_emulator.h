@@ -15,6 +15,9 @@
 #include "hw/boards.h"
 #include "hw/sysbus.h"
 #include "hw/intc/arm_gic.h"
+#include "hw/misc/a9scu.h"
+#include "hw/timer/a9gtimer.h"
+#include "hw/timer/arm_mptimer.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/char/pl011.h"
@@ -33,6 +36,10 @@
 /* M7322 MIU pipe handshake: immediate completion in the coherent model. */
 #define CH_MIU_FIRE 0x203114
 #define CH_MIU_DONE 0x203140
+#define CH_CLK_MEAS_COUNT 0x203be8
+#define CH_CLK_MEAS_CTRL  0x203bec
+#define CH_CLK_TYPE_CA55  0x203bf0
+#define CH_CLK_TYPE_MPL   0x203bf4
 
 /* Local BDMA (SBoot _memcpy): src/dst/len as u16 lo/hi pairs, fire+status. */
 #define CH_BDMA_FIRE   0x201200

@@ -1,5 +1,5 @@
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 490234b..806843d 100644
+index 490234b..226b4f5 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -72,4 +72,5 @@ system_ss.add(when: 'CONFIG_SX1', if_true: files('omap_sx1.c'))
@@ -210,7 +210,7 @@ index 58919b6..3035c37 100644
  DEF_HELPER_2(get_r13_banked, i32, env, i32)
  DEF_HELPER_3(set_r13_banked, void, env, i32, i32)
 diff --git a/target/arm/tcg/cpu64.c b/target/arm/tcg/cpu64.c
-index 2963d75..57e12f3 100644
+index 2963d75..21482a7 100644
 --- a/target/arm/tcg/cpu64.c
 +++ b/target/arm/tcg/cpu64.c
 @@ -201,11 +201,46 @@ static void cpu_max_get_l0gptsz(Object *obj, Visitor *v, const char *name,
@@ -260,6 +260,22 @@ index 2963d75..57e12f3 100644
      set_feature(&cpu->env, ARM_FEATURE_V8);
      set_feature(&cpu->env, ARM_FEATURE_NEON);
      set_feature(&cpu->env, ARM_FEATURE_GENERIC_TIMER);
+@@ -230,6 +265,15 @@ static void aarch64_a55_initfn(Object *obj)
+     cpu->isar.id_aa64pfr1  = 0x0000000000000010ull;
+     cpu->id_afr0       = 0x00000000;
+     cpu->isar.id_dfr0  = 0x04010088;
++    /* The M7322 uses its Cortex-A55 cores with an AArch32 EL1 Linux.
++     * Describe the architectural v7-compatible debug interface in that
++     * state: six breakpoint and four watchpoint register pairs, as on
++     * the closely related Cortex-A35 model. Upstream QEMU leaves these
++     * zero because its AArch64-focused A55 model normally only needs
++     * AArch32 at EL0; zero suppresses DBGDIDR entirely. */
++    cpu->isar.dbgdidr = 0x3516d000;
++    cpu->isar.dbgdevid = 0x01110f13;
++    cpu->isar.dbgdevid1 = 0x2;
+     cpu->isar.id_isar0 = 0x02101110;
+     cpu->isar.id_isar1 = 0x13112111;
+     cpu->isar.id_isar2 = 0x21232042;
 diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
 index 422445a..51e418c 100644
 --- a/target/arm/tcg/translate-a64.c

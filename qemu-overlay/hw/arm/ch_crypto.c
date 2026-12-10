@@ -269,10 +269,34 @@ void ch_aes_observe(uint8_t *regs)
         return;
     }
     uint8_t key[16];
+    bool swkey_zero = true;
     for (unsigned i = 0; i < 8; i++) {
         uint16_t word = ch_fcie_reg(regs, 0x24799c - i * 4);
         key[2 * i] = word >> 8;
         key[2 * i + 1] = word;
+        if (word) {
+            swkey_zero = false;
+        }
+    }
+    /* Housekeeping secure boot reads the AES boot key from the customer
+     * key-bank structure. That provisioning chain is outside the ARM CPUs;
+     * when the key-bank model has not populated it, the guest programs an
+     * all-zero software key. Permit an externally provisioned key file to
+     * stand for the secure-key content in that case. The file is local,
+     * gitignored, and never embedded in this repository. */
+    if (swkey_zero || len > 1024 * 1024) {
+        const char *keypath = g_getenv("CH_AES_BOOT_KEY");
+        if (!keypath || !*keypath) {
+            keypath = "firmware/aes-boot-key.bin";
+        }
+        g_autofree uint8_t *filekey = NULL;
+        size_t filekey_len = 0;
+        if (g_file_get_contents(keypath, (char **)&filekey,
+                                &filekey_len, NULL) && filekey_len == 16) {
+            memcpy(key, filekey, 16);
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-aesdma: using provisioned AES boot key\n");
+        }
     }
     Error *err = NULL;
     QCryptoCipher *cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_128,

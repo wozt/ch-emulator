@@ -28,6 +28,7 @@ static uint8_t ch_rpmb_req_rsp;
 static uint16_t ch_rpmb_req_addr;
 static bool ch_rpmb_pending;
 static bool ch_write_pending;
+static uint32_t ch_write_lba;
 
 static bool ch_rpmb_active(void)
 {
@@ -196,10 +197,51 @@ static void ch_rpmb_data_phase(uint8_t *regs)
     }
 }
 
-/* User-area write data phase: the card accepts the payload and drops it.
- * The backing image is opened read-only, so firmware writes (panel/db
- * saves, env updates) are discarded; this keeps them from failing while
- * never mutating the backup image. */
+/* Volatile copy-on-write overlay. The backing image remains read-only,
+ * but sector writes must be visible to subsequent guest reads during the
+ * same QEMU run or filesystem journal replay and write verification fail. */
+static GHashTable *ch_emmc_cow;
+
+static uint64_t ch_cow_key(unsigned part, uint32_t lba)
+{
+    return ((uint64_t)part << 32) | lba;
+}
+
+static void ch_emmc_cow_write(unsigned part, uint32_t lba,
+                              const uint8_t *data, uint32_t len)
+{
+    if (!ch_emmc_cow) {
+        ch_emmc_cow = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                            NULL, g_free);
+    }
+    for (uint32_t off = 0; off + 512 <= len; off += 512, lba++) {
+        gpointer key = (gpointer)(uintptr_t)ch_cow_key(part, lba);
+        uint8_t *sec = g_hash_table_lookup(ch_emmc_cow, key);
+        if (!sec) {
+            sec = g_malloc(512);
+            g_hash_table_insert(ch_emmc_cow, key, sec);
+        }
+        memcpy(sec, data + off, 512);
+    }
+}
+
+static void ch_emmc_cow_read(unsigned part, uint32_t lba,
+                             uint8_t *data, uint32_t len)
+{
+    if (!ch_emmc_cow) {
+        return;
+    }
+    for (uint32_t off = 0; off + 512 <= len; off += 512, lba++) {
+        uint8_t *sec = g_hash_table_lookup(ch_emmc_cow,
+            (gpointer)(uintptr_t)ch_cow_key(part, lba));
+        if (sec) {
+            memcpy(data + off, sec, 512);
+        }
+    }
+}
+
+/* User-area write data phase. The backing image is opened read-only;
+ * payloads are committed to the volatile copy-on-write overlay instead. */
 static void ch_fcie_write_discard(uint8_t *regs)
 {
     uint64_t addr = ch_fcie_reg(regs, 0x22260c) |
@@ -216,7 +258,18 @@ static void ch_fcie_write_discard(uint8_t *regs)
         regs[CH_FCIE_SD_STATUS] |= 0x20;
         return;
     }
-    qemu_log_mask(LOG_UNIMP, "ch-fcie: discard user write blocks=%u "
+    {
+        g_autofree uint8_t *data = g_malloc(len);
+        if (address_space_read(&address_space_memory,
+                               0x20000000ULL + addr,
+                               MEMTXATTRS_UNSPECIFIED, data, len) != MEMTX_OK) {
+            regs[CH_FCIE_SD_STATUS] |= 0x20;
+            return;
+        }
+        ch_emmc_cow_write(ch_ext_csd[179] & 7, ch_write_lba,
+                          data, len);
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-fcie: cow user write blocks=%u "
                   "len=%u dma=0x%08" PRIx64 "\n", blocks, len, addr);
 }
 
@@ -351,6 +404,134 @@ uint16_t ch_fcie_reg(const uint8_t *regs, unsigned off)
     return regs[off] | ((uint16_t)regs[off + 1] << 8);
 }
 
+#define CH_MIU0_BUS_BASE 0x20000000ULL
+#define CH_MIU1_BUS_BASE 0xa0000000ULL
+#define CH_MIU1_SIZE     (1024ULL * 1024 * 1024)
+#define CH_ADMA_DESC_MAX 512
+
+typedef struct ChAdmaSeg {
+    uint64_t host;
+    uint32_t len;
+    uint32_t jobcnt;
+} ChAdmaSeg;
+
+static uint32_t ch_ldl_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool ch_fcie_dma_translate(unsigned miusel, uint64_t off, uint32_t len,
+                                  uint64_t *host)
+{
+    uint64_t base, size;
+
+    if (miusel == 0) {
+        base = CH_MIU0_BUS_BASE;
+        size = ch_miu0_size;
+    } else if (miusel == 1) {
+        base = CH_MIU1_BUS_BASE;
+        size = CH_MIU1_SIZE;
+    } else {
+        return false;
+    }
+    if (off > size || len > size - off) {
+        return false;
+    }
+    *host = base + off;
+    return true;
+}
+
+/* MStar FCIE ADMA descriptors are 16-byte little-endian records:
+ * word0 bit0=end, bits1-2=MIU select, bits16-31=job count;
+ * word1=MIU offset, word2=byte length, word3=high address. */
+static bool ch_fcie_adma_walk(uint8_t *regs, ChAdmaSeg *segs,
+                              unsigned *nseg_out, uint32_t *total_out)
+{
+    uint64_t table_off = ch_fcie_reg(regs, 0x22260c) |
+                         ((uint64_t)ch_fcie_reg(regs, 0x222610) << 16);
+    uint32_t table_len = ch_fcie_reg(regs, 0x222614) |
+                         ((uint32_t)ch_fcie_reg(regs, 0x222618) << 16);
+    unsigned table_sel = (regs[0x222608] >> 2) & 3;
+    uint64_t table_host;
+    uint32_t total = 0;
+    unsigned nseg = 0;
+
+    /* The length register is the stride/length of one descriptor in this
+     * mode, not the payload length. Only the first record needs a bounds
+     * check here; every following record is validated by its memory read. */
+    if (table_len != 0x10 ||
+        !ch_fcie_dma_translate(table_sel, table_off, 0x10, &table_host)) {
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-fcie: bad ADMA table sel=%u off=0x%" PRIx64
+                      " len=0x%x\n", table_sel, table_off, table_len);
+        return false;
+    }
+
+    for (unsigned i = 0; i < CH_ADMA_DESC_MAX; i++) {
+        uint8_t d[16];
+        uint32_t ctrl, len, addr2;
+        uint64_t off, host;
+        unsigned miusel, jobcnt;
+
+        if (address_space_read(&address_space_memory, table_host + i * 16,
+                               MEMTXATTRS_UNSPECIFIED, d, sizeof(d)) != MEMTX_OK) {
+            qemu_log_mask(LOG_UNIMP, "ch-fcie: ADMA desc%u read failed\n", i);
+            return false;
+        }
+        ctrl = ch_ldl_le(d);
+        off = ch_ldl_le(d + 4);
+        len = ch_ldl_le(d + 8);
+        addr2 = ch_ldl_le(d + 12);
+        miusel = (ctrl >> 1) & 3;
+        jobcnt = ctrl >> 16;
+        if (addr2 || !len || !jobcnt || len > UINT32_MAX - total ||
+            !ch_fcie_dma_translate(miusel, off, len, &host)) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-fcie: bad ADMA desc%u ctrl=0x%08x off=0x%" PRIx64
+                          " len=0x%x hi=0x%x\n", i, ctrl, off, len, addr2);
+            return false;
+        }
+        segs[nseg++] = (ChAdmaSeg){ .host = host, .len = len, .jobcnt = jobcnt };
+        total += len;
+        if (ctrl & 1) {
+            *nseg_out = nseg;
+            *total_out = total;
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-fcie: ADMA table=0x%" PRIx64 " segs=%u total=%u\n",
+                          table_host, nseg, total);
+            return true;
+        }
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-fcie: unterminated ADMA table\n");
+    return false;
+}
+
+static bool ch_fcie_ext_adma(uint8_t *regs)
+{
+    ChAdmaSeg segs[CH_ADMA_DESC_MAX];
+    unsigned nseg = 0;
+    uint32_t total = 0, done = 0;
+
+    if (!ch_fcie_adma_walk(regs, segs, &nseg, &total) || total != 512 ||
+        ch_fcie_reg(regs, 0x222624) != 512) {
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-fcie: bad EXT_CSD ADMA total=%u blk=%u\n",
+                      total, ch_fcie_reg(regs, 0x222624));
+        return false;
+    }
+    for (unsigned i = 0; i < nseg; i++) {
+        if (address_space_write(&address_space_memory, segs[i].host,
+                                MEMTXATTRS_UNSPECIFIED, ch_ext_csd + done,
+                                segs[i].len) != MEMTX_OK) {
+            return false;
+        }
+        done += segs[i].len;
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-fcie: EXT_CSD ADMA segs=%u\n", nseg);
+    return done == 512;
+}
+
 static bool ch_fcie_ext_dma(uint8_t *regs)
 {
     uint64_t addr = ch_fcie_reg(regs, 0x22260c) |
@@ -375,7 +556,98 @@ static bool ch_fcie_ext_dma(uint8_t *regs)
     return true;
 }
 
-/* Read-only, synchronous MIU0 transfer. No ADMA or write support. */
+/* ADMA write data phase. The backing image remains read-only, so the
+ * card accepts validated scatter-gather payloads and drops them. */
+static void ch_fcie_write_discard_adma(uint8_t *regs)
+{
+    ChAdmaSeg segs[CH_ADMA_DESC_MAX];
+    unsigned nseg = 0;
+    uint32_t total = 0;
+
+    if (!ch_fcie_adma_walk(regs, segs, &nseg, &total) ||
+        !total || (total & 511) ||
+        ch_fcie_reg(regs, 0x222624) != 512) {
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-fcie: bad write ADMA segs=%u len=%u blk=%u\n",
+                      nseg, total, ch_fcie_reg(regs, 0x222624));
+        regs[CH_FCIE_SD_STATUS] |= 0x20;
+        return;
+    }
+    for (unsigned i = 0; i < nseg; i++) {
+        if (segs[i].len & 511) {
+            regs[CH_FCIE_SD_STATUS] |= 0x20;
+            return;
+        }
+    }
+    {
+        uint32_t done = 0;
+        for (unsigned i = 0; i < nseg; i++) {
+            g_autofree uint8_t *data = g_malloc(segs[i].len);
+            if (address_space_read(&address_space_memory, segs[i].host,
+                                   MEMTXATTRS_UNSPECIFIED, data,
+                                   segs[i].len) != MEMTX_OK) {
+                regs[CH_FCIE_SD_STATUS] |= 0x20;
+                return;
+            }
+            ch_emmc_cow_write(ch_ext_csd[179] & 7,
+                              ch_write_lba + done / 512,
+                              data, segs[i].len);
+            done += segs[i].len;
+        }
+    }
+    qemu_log_mask(LOG_UNIMP,
+                  "ch-fcie: cow user ADMA write segs=%u len=%u\n",
+                  nseg, total);
+}
+
+static bool ch_fcie_read_adma(uint8_t *regs, uint8_t cmd, uint32_t lba)
+{
+    ChAdmaSeg segs[CH_ADMA_DESC_MAX];
+    unsigned nseg = 0;
+    uint32_t total = 0, done = 0;
+    unsigned part = ch_ext_csd[179] & 7;
+    int fd = part == 0 ? ch_emmc_fd :
+             part <= 2 ? ch_emmc_boot_fd[part - 1] : -1;
+    uint64_t sectors = part <= 2 ? ch_emmc_sectors[part] : 0;
+    uint64_t blocks;
+
+    if (!ch_fcie_adma_walk(regs, segs, &nseg, &total)) {
+        return false;
+    }
+    blocks = total / 512;
+    qemu_log_mask(LOG_UNIMP,
+                  "ch-fcie: read CMD%u LBA=%u ADMA segs=%u blocks=%" PRIu64
+                  " len=%u part=%u\n", cmd, lba, nseg, blocks, total, part);
+    if (fd < 0 || !total || (total & 511) ||
+        (cmd == 17 && blocks != 1) ||
+        ch_fcie_reg(regs, 0x222624) != 512 ||
+        lba >= sectors || blocks > sectors - lba) {
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-fcie: ADMA read validation failed fd=%d total=%u"
+                      " block_size=%u sectors=%" PRIu64 " part=%u\n",
+                      fd, total, ch_fcie_reg(regs, 0x222624), sectors, part);
+        return false;
+    }
+    for (unsigned i = 0; i < nseg; i++) {
+        g_autofree uint8_t *data = g_malloc(segs[i].len);
+        off_t off = (off_t)((uint64_t)lba * 512 + done);
+        if (pread(fd, data, segs[i].len, off) != segs[i].len) {
+            return false;
+        }
+        if (!(segs[i].len & 511)) {
+            ch_emmc_cow_read(part, lba + done / 512, data, segs[i].len);
+        }
+        if (address_space_write(&address_space_memory, segs[i].host,
+                                MEMTXATTRS_UNSPECIFIED, data,
+                                segs[i].len) != MEMTX_OK) {
+            return false;
+        }
+        done += segs[i].len;
+    }
+    return done == total;
+}
+
+/* Read-only, synchronous transfer. Write support is modelled separately. */
 static bool ch_fcie_read_dma(uint8_t *regs, uint8_t cmd, uint32_t lba)
 {
     uint64_t addr = ch_fcie_reg(regs, 0x22260c) |
@@ -411,6 +683,7 @@ static bool ch_fcie_read_dma(uint8_t *regs, uint8_t cmd, uint32_t lba)
     if (pread(fd, data, len, (off_t)((uint64_t)lba * 512)) != len) {
         return false;
     }
+    ch_emmc_cow_read(part, lba, data, len);
     return address_space_write(&address_space_memory, 0x20000000ULL + addr,
                                MEMTXATTRS_UNSPECIFIED, data, len) == MEMTX_OK;
 }
@@ -456,6 +729,8 @@ void ch_fcie_command(uint8_t *regs)
         ch_write_pending = false;
         if (rpmb) {
             ch_rpmb_data_phase(regs);
+        } else if (ctrl & 0x20) {
+            ch_fcie_write_discard_adma(regs);
         } else {
             ch_fcie_write_discard(regs);
         }
@@ -483,10 +758,13 @@ void ch_fcie_command(uint8_t *regs)
         ch_write_pending = false;
         ch_rpmb_pending = false;
     } else if (cmd == 1 && (ctrl & 2) && ch_emmc_state <= CH_READY) {
-        uint32_t ocr = arg & 0x40ff8080u;
-        if (ocr & 0x00ff8080u) {
+        /* CMD1 with arg=0 is the standard OCR discovery probe used by the
+         * Linux MMC core before it sends the host voltage mask. The card
+         * response still carries its real OCR; it is not an echo of arg.
+         * This synthetic card is sector-mode, 3.x-volt capable, and ready. */
+        uint32_t ocr = 0xc0ff8080u;
+        if (arg & 0x00ff8080u) {
             ch_emmc_state = CH_READY;
-            ocr |= 0x80000000u;
         }
         regs[CH_FCIE_FIFO] = 0x3f;
         regs[CH_FCIE_FIFO + 1] = ocr >> 24;
@@ -535,12 +813,15 @@ void ch_fcie_command(uint8_t *regs)
          * Partition access remains user-area only until backing exists. */
         bool allowed = (index == 162 && next <= 2 &&
                         (old == 0 || old == next)) ||
+                       (index == 33 && next <= 1) ||
+                       (index == 34 && next <= 3) ||
+                       (index == 165 && next <= 1) ||
                        (index == 175 && next <= 1) ||
                        (index == 179 && next <= 0x1f) ||
                        (index == 183 && next <= 2) ||
                        (index == 185 && next <= 1) ||
                        (index == 187 && next <= 15);
-        if (access >= 1 && access <= 3 && !(arg & 0xff) &&
+        if (access >= 1 && access <= 3 && !(arg & 0xf8) &&
             allowed) {
             ch_ext_csd[index] = next;
             ch_fcie_r1(regs, cmd);
@@ -582,8 +863,9 @@ void ch_fcie_command(uint8_t *regs)
     } else if (cmd == 8 && (ctrl & 0x1e) == 0x0e &&
                ch_emmc_state == CH_TRAN && arg == 0) {
         ch_fcie_r1(regs, cmd);
-        if (!(ctrl & 0x20) && !(regs[0x22262c] & 0x10) &&
-            ch_fcie_ext_dma(regs)) {
+        if (!(regs[0x22262c] & 0x10) &&
+            ((ctrl & 0x20) ? ch_fcie_ext_adma(regs) :
+             ch_fcie_ext_dma(regs))) {
             regs[CH_FCIE_EVENT] |= 1;
         } else {
             qemu_log_mask(LOG_UNIMP, "ch-fcie: unsupported EXT_CSD DMA setup\n");
@@ -600,8 +882,9 @@ void ch_fcie_command(uint8_t *regs)
                 regs[CH_FCIE_SD_STATUS] |= 0x20;
                 regs[CH_FCIE_EVENT] |= 4;
             }
-        } else if (!(ctrl & 0x20) && !(regs[0x22262c] & 0x10) &&
-            ch_fcie_read_dma(regs, cmd, arg)) {
+        } else if (!(regs[0x22262c] & 0x10) &&
+            ((ctrl & 0x20) ? ch_fcie_read_adma(regs, cmd, arg) :
+             ch_fcie_read_dma(regs, cmd, arg))) {
             regs[CH_FCIE_EVENT] |= 1;
         } else {
             qemu_log_mask(LOG_UNIMP, "ch-fcie: sector read rejected\n");
@@ -615,12 +898,14 @@ void ch_fcie_command(uint8_t *regs)
         /* RPMB request frame: R1 now, payload arrives in the DAT_EN|
          * DAT_DIR_W job that follows. */
         ch_rpmb_pending = true;
+        ch_write_lba = arg;
         ch_fcie_r1(regs, cmd);
     } else if ((cmd == 24 || cmd == 25) && (ctrl & 0x1e) == 0x06 &&
                ch_emmc_state == CH_TRAN && !ch_rpmb_active()) {
         /* User/boot-area write: R1 now, payload arrives in the
          * DAT_EN|DAT_DIR_W job that follows and is discarded. */
         ch_write_pending = true;
+        ch_write_lba = arg;
         ch_fcie_r1(regs, cmd);
     } else if (cmd == 23 && (ctrl & 2) && ch_emmc_state == CH_TRAN &&
                (arg & 0xffffu) && !(arg & 0x7fff0000u)) {
