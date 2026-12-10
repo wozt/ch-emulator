@@ -12,9 +12,9 @@
 #   EMMC_BOOT0/1    boot partition images   (default: chiqtvhack backup)
 #   SRAM_RSA_KEY    real mask-ROM SRAM key dump (default:
 #                   firmware/sram-rsa-key.bin; empty = derive from EMMC_BOOT0)
-#   SEED_TEE        wrapped TEE seed file   (default: unset = no injection.
-#                   Setting it makes OP-TEE really init and currently hangs
-#                   on unimplemented secure hardware - opt-in only)
+#   SEED_TEE        wrapped TEE seed file   (default:
+#                   firmware/efuse-seed-tee.bin; empty = no injection, OP-TEE
+#                   never starts and the chain stops before U-Boot)
 #   QEMU_MEM        guest RAM size          (default: 1024M)
 #   SRAM_SIZE       experimental SRAM size  (default: 131072 = 128 KiB)
 #   UART_LOG        serial output file      (default: live on stdio;
@@ -37,11 +37,11 @@ SBOOT_BIN=${SBOOT_BIN:-$ROOT/firmware/sboot.bin}
 EMMC_IMAGE=${EMMC_IMAGE:-$CHIQ/backup_02_12_2026/mmcblk0_full_20261203.img}
 EMMC_BOOT0=${EMMC_BOOT0:-$CHIQ/backup_02_12_2026/mmcblk0boot0.bin}
 EMMC_BOOT1=${EMMC_BOOT1:-$CHIQ/backup_02_12_2026/mmcblk0boot1.bin}
-SEED_TEE=${SEED_TEE:-}
+SEED_TEE=${SEED_TEE:-$ROOT/firmware/efuse-seed-tee.bin}
 SRAM_RSA_KEY=${SRAM_RSA_KEY:-$ROOT/firmware/sram-rsa-key.bin}
 QEMU_MEM=${QEMU_MEM:-1024M}
 SRAM_SIZE=${SRAM_SIZE:-131072}
-SMP=${SMP:-1}
+SMP=${SMP:-4}
 UART_LOG=${UART_LOG:-}
 SERIAL=${SERIAL:-}
 TRACE_LOG=${TRACE_LOG:-$ROOT/logs/sboot-trace.log}

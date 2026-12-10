@@ -62,9 +62,54 @@ static void ch_m7322_kick_parked(void)
 
 static QEMUTimer *ch_m7322_kick_timer;
 
+/* BL31 secondary-release bridge. The primary CPU releases secondary cores
+ * by writing {target_pc, 0xfac0|cpuid} into the MCT mailbox (MCT pointer in
+ * [0x20080000], flag at MCT+4) and waiting for an acknowledgement. The
+ * released core then re-enters BL31 which spins on a *fixed* per-core wait
+ * flag at 0x5e81f244 expecting the same 0xfac0|cpuid value. On real hardware
+ * those two locations are the same physical mailbox; in this layout the MCT
+ * mailbox (DRAM) and the BL31 wait flag differ, so the release value never
+ * reaches the spinning core and every core deadlocks. Mirror the primary's
+ * release value onto the BL31 wait flag so the handshake can complete. */
+#define CH_BL31_WAIT_FLAG 0x5e81f244ULL
+#define CH_MCTPTR_ADDR    0x20080000ULL
+
+static uint32_t ch_ldw(uint64_t addr)
+{
+    uint32_t v = 0;
+    address_space_rw(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
+                     (uint8_t *)&v, sizeof(v), false);
+    return v;
+}
+
+static void ch_stw(uint64_t addr, uint32_t v)
+{
+    address_space_rw(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
+                     (uint8_t *)&v, sizeof(v), true);
+}
+
+static void ch_m7322_bridge_release(void)
+{
+    uint32_t mct = ch_ldw(CH_MCTPTR_ADDR);
+    uint32_t val;
+
+    if (mct == 0) {
+        return;
+    }
+    val = ch_ldw((uint64_t)mct + 4);
+    /* Release values are 0xfac0|cpuid for the small cpu index range. The
+     * released core reads its jump target from 0x5e81f240 alongside the
+     * flag, so mirror both words of the mailbox slot. */
+    if ((val & 0xfff0) == 0xfac0 && ch_ldw(CH_BL31_WAIT_FLAG) != val) {
+        ch_stw(CH_BL31_WAIT_FLAG - 4, ch_ldw((uint64_t)mct));
+        ch_stw(CH_BL31_WAIT_FLAG, val);
+    }
+}
+
 static void ch_m7322_kick_cb(void *opaque)
 {
     ch_m7322_kick_parked();
+    ch_m7322_bridge_release();
     timer_mod(ch_m7322_kick_timer,
               qemu_clock_get_ns(QEMU_CLOCK_HOST) + 50 * 1000 * 1000);
 }
@@ -100,6 +145,7 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         ch_sec_cmd_code = (uint16_t)value;
     }
     ch_m7322_kick_parked();
+    ch_m7322_bridge_release();
     if (ch_trace_regs() && offset >= 0x206780 && offset < 0x2067a0) {
         qemu_log_mask(LOG_UNIMP, "ch-magic: write offset=0x%" HWADDR_PRIx
                       " size=%u value=0x%" PRIx64 "\n",
@@ -587,10 +633,14 @@ static void ch_m7322_start(MachineState *ms)
     DeviceState *gic = qdev_new(TYPE_ARM_GIC);
     SysBusDevice *bus = SYS_BUS_DEVICE(gic);
 
-    /* Stock DTB uses GICv2. 256 lines is a provisional capacity. */
+    /* Stock DTB uses GICv2. The firmware programs ISENABLER/ICENABLER
+     * words past index 7 (byte offsets 0x120/0x1a0), i.e. IRQ lines
+     * >= 256, so 256 lines is not enough; the GIC-400 tops out at
+     * 512. Use that or the distributor reports Bad offset and the
+     * interrupt enables silently no-op. */
     qdev_prop_set_uint32(gic, "revision", 2);
     qdev_prop_set_uint32(gic, "num-cpu", ncpu);
-    qdev_prop_set_uint32(gic, "num-irq", 256);
+    qdev_prop_set_uint32(gic, "num-irq", 512);
     sysbus_realize_and_unref(bus, &error_fatal);
     sysbus_mmio_map(bus, 0, 0x16001000ULL);
     sysbus_mmio_map(bus, 1, 0x16002000ULL);
