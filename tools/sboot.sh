@@ -10,6 +10,8 @@
 #                   mmcblk0boot0.bin if lost)
 #   EMMC_IMAGE      user-area image         (default: firmware/emmc-test.img)
 #   EMMC_BOOT0/1    boot partition images   (default: chiqtvhack backup)
+#   SRAM_RSA_KEY    real mask-ROM SRAM key dump (default:
+#                   firmware/sram-rsa-key.bin; empty = derive from EMMC_BOOT0)
 #   SEED_TEE        wrapped TEE seed file   (default: unset = no injection.
 #                   Setting it makes OP-TEE really init and currently hangs
 #                   on unimplemented secure hardware - opt-in only)
@@ -36,6 +38,7 @@ EMMC_IMAGE=${EMMC_IMAGE:-$CHIQ/backup_02_12_2026/mmcblk0_full_20261203.img}
 EMMC_BOOT0=${EMMC_BOOT0:-$CHIQ/backup_02_12_2026/mmcblk0boot0.bin}
 EMMC_BOOT1=${EMMC_BOOT1:-$CHIQ/backup_02_12_2026/mmcblk0boot1.bin}
 SEED_TEE=${SEED_TEE:-}
+SRAM_RSA_KEY=${SRAM_RSA_KEY:-$ROOT/firmware/sram-rsa-key.bin}
 QEMU_MEM=${QEMU_MEM:-1024M}
 SRAM_SIZE=${SRAM_SIZE:-131072}
 SMP=${SMP:-1}
@@ -57,6 +60,9 @@ export CH_SRAM_SIZE=$SRAM_SIZE
 export CH_AES_EXPERIMENTAL=1
 if [ -n "$SEED_TEE" ]; then
     export CH_EFUSE_SEED_TEE=$SEED_TEE
+fi
+if [ -n "$SRAM_RSA_KEY" ]; then
+    export CH_RSA_KEY_FILE=$SRAM_RSA_KEY
 fi
 export CH_EMMC_IMAGE=$EMMC_IMAGE
 export CH_EMMC_BOOT0=$EMMC_BOOT0

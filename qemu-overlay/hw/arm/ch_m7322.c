@@ -429,27 +429,51 @@ static void ch_boot_window_init(MachineState *ms)
     qemu_log_mask(LOG_GUEST_ERROR, "ch-sram: mapped %" PRIu64
                   " bytes read/write at 0x1fc00000 (experimental size)\n", size);
 
-    /* RSA boot public key at 0x1FC0F000 (N) / 0x1FC0F100 (E): the mask
-     * ROM normally deposits it; SBoot finds it through POR_STATUS.
-     * Modulus = boot0 partition bytes 0..255 as a big-endian integer,
-     * stored as 64 little-endian u32 limbs (LSW first) to match the
-     * forward IND32 loads. Exponent = 0x10001 in limb 0. */
-    if (ch_emmc_boot_fd_get(0) >= 0 && size > 0x10200) {
-        uint8_t pub[256];
-        if (pread(ch_emmc_boot_fd_get(0), pub, sizeof(pub), 0) ==
-            (ssize_t)sizeof(pub)) {
-            unsigned i;
-            uint32_t limb;
-            ch_rsa_keybuf = g_malloc0(0x200);
-            for (i = 0; i < 64; i++) {
-                limb = ((uint32_t)pub[252 - 4 * i] << 24) |
-                                ((uint32_t)pub[253 - 4 * i] << 16) |
-                                ((uint32_t)pub[254 - 4 * i] << 8) |
-                                (uint32_t)pub[255 - 4 * i];
-                memcpy(ch_rsa_keybuf + 4 * i, &limb, 4);
+    /* RSA boot public key overlay at 0x1FC0F000: modulus limbs at
+     * +0x000, exponent at +0x100 (POR_STATUS publishes N->0xF000,
+     * E->0xF100). The mask ROM really deposits the key near
+     * 0x1FC0F1B4; CH_RSA_KEY_FILE points to a dump of that SRAM page
+     * (firmware/sram-rsa-key.bin), from which we lift the modulus
+     * limbs (file +0x1B4, 256B) and exponent (file +0x2B4, 4B).
+     * Without the dump we derive the identical bytes from
+     * boot0[0:256] = RSAboot_pub.bin: the guest reads the modulus as
+     * raw u32 words and reverses their order (getHash0PublicKeyN/E),
+     * so the served image is boot0 with the 64 modulus words reversed,
+     * yielding publicKeyN == boot0[0..255] and e == 0x10001. */
+    if (size > 0x10200) {
+        int have_key = 0;
+        const char *kpath = g_getenv("CH_RSA_KEY_FILE");
+        if (kpath && *kpath) {
+            int kfd = open(kpath, O_RDONLY | O_NONBLOCK);
+            if (kfd >= 0) {
+                uint8_t blob[0x400];
+                ssize_t kn = pread(kfd, blob, sizeof(blob), 0);
+                close(kfd);
+                if (kn >= 0x2b8) {
+                    ch_rsa_keybuf = g_malloc0(0x200);
+                    memcpy(ch_rsa_keybuf, blob + 0x1b4, 256);
+                    memcpy(ch_rsa_keybuf + 0x100, blob + 0x2b4, 4);
+                    have_key = 1;
+                }
             }
-            limb = 0x00010001;
-            memcpy(ch_rsa_keybuf + 0x100, &limb, 4);
+        }
+        if (!have_key && ch_emmc_boot_fd_get(0) >= 0) {
+            uint8_t pub[256];
+            if (pread(ch_emmc_boot_fd_get(0), pub, sizeof(pub), 0) ==
+                (ssize_t)sizeof(pub)) {
+                unsigned i;
+                ch_rsa_keybuf = g_malloc0(0x200);
+                for (i = 0; i < 64; i++) {
+                    memcpy(ch_rsa_keybuf + 4 * i, pub + 4 * (63 - i), 4);
+                }
+                ch_rsa_keybuf[0x100] = 0x00;
+                ch_rsa_keybuf[0x101] = 0x01;
+                ch_rsa_keybuf[0x102] = 0x00;
+                ch_rsa_keybuf[0x103] = 0x01;
+                have_key = 1;
+            }
+        }
+        if (have_key) {
             MemoryRegion *kr = g_new0(MemoryRegion, 1);
             memory_region_init_io(kr, OBJECT(ms), &ch_rsa_key_ops, NULL,
                                   "ch-rsa-key", 0x200);

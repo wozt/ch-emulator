@@ -165,8 +165,12 @@ auto-cleared, FileOut reads Z back. Verified end-to-end: boot chunk
 auth produces valid PKCS#1 v1.5 padding with the real SHA-256.
 
 Two key-loading conventions coexist. v1 (SBoot chunk auth) reads E/N
-from POR_STATUS-provisioned SRAM limbs; we provision the boot modulus
-(Limb LSW-first) from boot0[0:256] = RSAboot_pub.bin at machine reset.
+from POR_STATUS-provisioned SRAM; we provision the boot modulus from
+boot0[0:256] = RSAboot_pub.bin at machine reset. The guest reads the
+modulus as raw u32 words and reverses their order (getHash0PublicKeyN/E
+in U-Boot), so the served image must be boot0 with the 64 modulus words
+reversed - verified against a real SRAM dump (`/dev/mem` on the live TV)
+to yield publicKeyN == boot0[0..255] and exponent 0x00010001.
 v2 (MDrv_AESDMA_SecureMain_v2, embedded .data keys) loads N backwards
 and E as a single word: N/E arrive byte-swapped vs limb order. Detected
 by the swapped exponent word 0x01000100 (or an even modulus limb) and
