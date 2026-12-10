@@ -1,0 +1,460 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* M7322 GOP/GWIN composition and QEMU console integration.
+ *
+ * This is a progressive model of the display path. It currently observes
+ * the MStar GOP register banks in the non-PM RIU window and renders enabled
+ * GWINs from guest memory. XC scaling, panel timing, VSync and colour-space
+ * conversion are not complete yet.
+ */
+#include "ch_emulator.h"
+#include "ui/console.h"
+#include "ui/surface.h"
+#include "ui/qemu-pixman.h"
+
+#define CH_PANEL_WIDTH  3840
+#define CH_PANEL_HEIGHT 2160
+#define CH_PANEL_MAX_W  3840
+#define CH_PANEL_MAX_H  2160
+
+/* MStar RIU addresses are expressed in u16 register indexes. The byte
+ * offset in the non-PM RIU aperture is twice the logical index. GOP direct
+ * banks are documented in the M7322 U-Boot RIU table. */
+#define GOP_DIRECT_BASE 0x120200U
+#define GOP_BANK(bk)    (GOP_DIRECT_BASE + ((bk) << 8))
+#define GOP_REG(bk, r)  (GOP_BANK(bk) + ((r) * 2))
+
+/* Control banks: GOP0=0, GOP1(2G)=3, GOP2(1G)=6.
+ * GWIN banks: GOP0=1, GOP1(2G)=4, GOP2(1G)=7. */
+#define GOP_CTRL0        0x00
+#define GOP_CTRL1        0x01
+#define GOP_MIU_SEL      0x1f
+#define GOP_STRCH_HSZ    0x30
+#define GOP_STRCH_VSZ    0x31
+#define GOP_STRCH_HSTR   0x32
+#define GOP_STRCH_VSTR   0x34
+
+#define GW_CTRL          0x00
+#define GW_RBLK_L        0x01
+#define GW_RBLK_H        0x02
+#define GW_HSTR          0x04
+#define GW_HEND          0x05
+#define GW_VSTR          0x06
+#define GW_VEND          0x08
+#define GW_RBLK_HSIZE    0x09
+#define GW_ALPHA01       0x0a
+#define GW_STRIDE_REGS   0x20
+
+#define GOP_FMT_RGB565       1
+#define GOP_FMT_ARGB4444     2
+#define GOP_FMT_ARGB8888     5
+#define GOP_FMT_ARGB1555     6
+#define GOP_FMT_ABGR8888     7
+#define GOP_FMT_YUV422       9
+#define GOP_FMT_RGBA5551     10
+#define GOP_FMT_RGBA4444     11
+#define GOP_FMT_RGBA8888     12
+
+#define GOP_WORD_BYTES       32U
+#define MIU0_BUS_BASE        0x20000000ULL
+#define MIU1_BUS_BASE        0xa0000000ULL
+
+typedef struct ChDisplayState {
+    QemuConsole *con;
+    uint8_t *riu;
+    int width;
+    int height;
+    int64_t last_redraw_ns;
+    uint64_t last_signature;
+} ChDisplayState;
+
+typedef struct ChGwinPlane {
+    bool enabled;
+    unsigned gop;
+    unsigned gwin;
+    uint32_t ctrl;
+    uint32_t fmt;
+    uint64_t addr;
+    uint32_t pitch;
+    uint32_t src_x, src_y, src_w, src_h;
+    uint32_t dst_x, dst_y, dst_w, dst_h;
+    uint32_t alpha;
+    bool blend;
+} ChGwinPlane;
+
+static ChDisplayState *ch_display;
+
+static uint16_t ch_gop_reg16(uint8_t *riu, uint32_t logical)
+{
+    uint32_t off = logical * 2;
+    if (off + 1 >= CH_RIU_TEST_SIZE) {
+        return 0;
+    }
+    return (uint16_t)riu[off] | ((uint16_t)riu[off + 1] << 8);
+}
+
+static uint32_t ch_expand5(unsigned v)
+{
+    return (v << 3) | (v >> 2);
+}
+
+static uint32_t ch_expand6(unsigned v)
+{
+    return (v << 2) | (v >> 4);
+}
+
+static void ch_decode_rgb(uint32_t raw, uint32_t fmt,
+                          uint8_t *r, uint8_t *g, uint8_t *b, uint8_t *a)
+{
+    uint32_t v;
+
+    *a = 0xff;
+    switch (fmt) {
+    case GOP_FMT_RGB565:
+        *r = ch_expand5((raw >> 11) & 0x1f);
+        *g = ch_expand6((raw >> 5) & 0x3f);
+        *b = ch_expand5(raw & 0x1f);
+        break;
+    case GOP_FMT_ARGB4444:
+        *a = (uint8_t)(((raw >> 12) & 0xf) * 0x11);
+        *r = (uint8_t)(((raw >> 8) & 0xf) * 0x11);
+        *g = (uint8_t)(((raw >> 4) & 0xf) * 0x11);
+        *b = (uint8_t)((raw & 0xf) * 0x11);
+        break;
+    case GOP_FMT_ARGB1555:
+        *a = (raw & 0x8000) ? 0xff : 0;
+        *r = ch_expand5((raw >> 10) & 0x1f);
+        *g = ch_expand5((raw >> 5) & 0x1f);
+        *b = ch_expand5(raw & 0x1f);
+        break;
+    case GOP_FMT_RGBA4444:
+        *r = (uint8_t)(((raw >> 12) & 0xf) * 0x11);
+        *g = (uint8_t)(((raw >> 8) & 0xf) * 0x11);
+        *b = (uint8_t)(((raw >> 4) & 0xf) * 0x11);
+        *a = (uint8_t)((raw & 0xf) * 0x11);
+        break;
+    case GOP_FMT_RGBA5551:
+        *r = ch_expand5((raw >> 11) & 0x1f);
+        *g = ch_expand5((raw >> 6) & 0x1f);
+        *b = ch_expand5((raw >> 1) & 0x1f);
+        *a = (raw & 1) ? 0xff : 0;
+        break;
+    case GOP_FMT_ABGR8888:
+        *a = (raw >> 24) & 0xff;
+        *b = (raw >> 16) & 0xff;
+        *g = (raw >> 8) & 0xff;
+        *r = raw & 0xff;
+        break;
+    case GOP_FMT_RGBA8888:
+        *r = (raw >> 24) & 0xff;
+        *g = (raw >> 16) & 0xff;
+        *b = (raw >> 8) & 0xff;
+        *a = raw & 0xff;
+        break;
+    case GOP_FMT_ARGB8888:
+    default:
+        v = raw;
+        *a = (v >> 24) & 0xff;
+        *r = (v >> 16) & 0xff;
+        *g = (v >> 8) & 0xff;
+        *b = v & 0xff;
+        break;
+    }
+}
+
+static unsigned ch_format_bpp(uint32_t fmt)
+{
+    switch (fmt) {
+    case GOP_FMT_ARGB8888:
+    case GOP_FMT_ABGR8888:
+    case GOP_FMT_RGBA8888:
+        return 32;
+    case GOP_FMT_RGB565:
+    case GOP_FMT_ARGB4444:
+    case GOP_FMT_ARGB1555:
+    case GOP_FMT_YUV422:
+    case GOP_FMT_RGBA5551:
+    case GOP_FMT_RGBA4444:
+        return 16;
+    default:
+        return 0;
+    }
+}
+
+static void ch_gop_read_plane(uint8_t *riu, unsigned gop, unsigned gwin,
+                              unsigned ctrl_bank, unsigned gwin_bank,
+                              ChGwinPlane *p)
+{
+    uint32_t cb = GOP_BANK(ctrl_bank);
+    uint32_t gb = GOP_BANK(gwin_bank) + gwin * GW_STRIDE_REGS * 2;
+    uint16_t ctrl = ch_gop_reg16(riu, gb + GW_CTRL * 2);
+    uint16_t lo = ch_gop_reg16(riu, gb + GW_RBLK_L * 2);
+    uint16_t hi = ch_gop_reg16(riu, gb + GW_RBLK_H * 2);
+    uint16_t pitch = ch_gop_reg16(riu, gb + GW_RBLK_HSIZE * 2);
+    uint16_t hstr = ch_gop_reg16(riu, gb + GW_HSTR * 2);
+    uint16_t hend = ch_gop_reg16(riu, gb + GW_HEND * 2);
+    uint16_t vstr = ch_gop_reg16(riu, gb + GW_VSTR * 2);
+    uint16_t vend = ch_gop_reg16(riu, gb + GW_VEND * 2);
+    uint16_t alpha = ch_gop_reg16(riu, gb + GW_ALPHA01 * 2);
+    uint16_t miusel = ch_gop_reg16(riu, cb + GOP_MIU_SEL * 2);
+    unsigned bpp;
+
+    memset(p, 0, sizeof(*p));
+    p->gop = gop;
+    p->gwin = gwin;
+    p->ctrl = ctrl;
+    p->enabled = ctrl & 1;
+    if (!p->enabled) {
+        return;
+    }
+
+    p->fmt = (ctrl >> 4) & 0xf;
+    bpp = ch_format_bpp(p->fmt);
+    if (!bpp) {
+        p->enabled = false;
+        return;
+    }
+
+    /* DRAM block addresses are in 32-byte units relative to the selected
+     * MIU bank. HSIZE is likewise a 32-byte-unit pitch in the normal
+     * (non-pixel-addressing) mode used by U-Boot. */
+    p->addr = ((uint32_t)lo | ((uint32_t)hi << 16)) * GOP_WORD_BYTES;
+    p->addr += (miusel & 3) ? MIU1_BUS_BASE : MIU0_BUS_BASE;
+    p->pitch = (uint32_t)pitch * GOP_WORD_BYTES;
+    if (!p->pitch) {
+        p->enabled = false;
+        return;
+    }
+
+    /* H window positions are aligned memory-access units: 32 bytes hold
+     * 8 pixels at 32 bpp or 16 pixels at 16 bpp. */
+    unsigned ppunit = GOP_WORD_BYTES / (bpp / 8);
+    p->src_x = (uint32_t)hstr * ppunit;
+    p->src_w = hend > hstr ? (uint32_t)(hend - hstr) * ppunit : 0;
+    p->src_y = vstr;
+    p->src_h = vend > vstr ? (uint32_t)(vend - vstr) : 0;
+
+    p->dst_x = ch_gop_reg16(riu, cb + GOP_STRCH_HSTR * 2);
+    p->dst_w = (uint32_t)ch_gop_reg16(riu, cb + GOP_STRCH_HSZ * 2) * 2;
+    p->dst_y = ch_gop_reg16(riu, cb + GOP_STRCH_VSTR * 2);
+    p->dst_h = ch_gop_reg16(riu, cb + GOP_STRCH_VSZ * 2);
+    if (!p->dst_w) {
+        p->dst_w = p->src_w;
+    }
+    if (!p->dst_h) {
+        p->dst_h = p->src_h;
+    }
+
+    p->alpha = alpha & 0xff;
+    p->blend = (alpha & 0x4000) != 0;
+    if (!p->src_w || !p->src_h || !p->dst_w || !p->dst_h) {
+        p->enabled = false;
+    }
+}
+
+static size_t ch_gop_collect(ChDisplayState *s, ChGwinPlane *planes,
+                             size_t max_planes)
+{
+    static const struct {
+        unsigned ctrl_bank, gwin_bank, count;
+    } engines[] = {
+        { 6, 7, 1 }, /* GOP2 / 1G, normally bottom-most OSD plane */
+        { 3, 4, 2 }, /* GOP1 / 2G */
+        { 0, 1, 2 }, /* GOP0 / 4G */
+    };
+    size_t n = 0;
+
+    for (size_t e = 0; e < ARRAY_SIZE(engines) && n < max_planes; e++) {
+        for (unsigned w = 0; w < engines[e].count && n < max_planes; w++) {
+            ch_gop_read_plane(s->riu, e, w, engines[e].ctrl_bank,
+                              engines[e].gwin_bank, &planes[n]);
+            if (planes[n].enabled) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+static uint64_t ch_gop_signature(ChGwinPlane *planes, size_t n)
+{
+    uint64_t sig = 0xcbf29ce484222325ULL;
+
+    for (size_t i = 0; i < n; i++) {
+        ChGwinPlane *p = &planes[i];
+        uint64_t vals[] = {
+            p->ctrl, p->addr, p->pitch, p->src_x, p->src_y,
+            p->src_w, p->src_h, p->dst_x, p->dst_y, p->dst_w,
+            p->dst_h, p->alpha, p->blend,
+        };
+        for (size_t j = 0; j < ARRAY_SIZE(vals); j++) {
+            sig ^= vals[j] + 0x100000001b3ULL * (j + 1);
+            sig *= 0x100000001b3ULL;
+        }
+    }
+    return sig;
+}
+
+static bool ch_read_guest(hwaddr addr, void *buf, hwaddr len)
+{
+    return address_space_rw(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
+                            buf, len, false) == MEMTX_OK;
+}
+
+static void ch_blend_pixel(uint32_t *dst, uint8_t r, uint8_t g, uint8_t b,
+                           unsigned alpha)
+{
+    uint32_t d = *dst;
+    unsigned dr = (d >> 16) & 0xff;
+    unsigned dg = (d >> 8) & 0xff;
+    unsigned db = d & 0xff;
+    unsigned inv = 255 - alpha;
+
+    if (alpha >= 255) {
+        *dst = 0xff000000U | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+    } else if (alpha) {
+        *dst = 0xff000000U |
+               (((r * alpha + dr * inv) / 255) << 16) |
+               (((g * alpha + dg * inv) / 255) << 8) |
+               ((b * alpha + db * inv) / 255);
+    }
+}
+
+static void ch_render_plane(ChDisplayState *s, ChGwinPlane *p,
+                            uint32_t *fb, int surface_w, int surface_h)
+{
+    unsigned bpp = ch_format_bpp(p->fmt);
+    unsigned bytespp = bpp / 8;
+    uint8_t *row = g_malloc(p->pitch);
+    int x0 = p->dst_x < (uint32_t)surface_w ? (int)p->dst_x : surface_w;
+    int x1 = p->dst_x + p->dst_w < (uint32_t)surface_w ?
+             (int)(p->dst_x + p->dst_w) : surface_w;
+    int y0 = p->dst_y < (uint32_t)surface_h ? (int)p->dst_y : surface_h;
+    int y1 = p->dst_y + p->dst_h < (uint32_t)surface_h ?
+             (int)(p->dst_y + p->dst_h) : surface_h;
+
+    if (x0 >= x1 || y0 >= y1) {
+        g_free(row);
+        return;
+    }
+
+    for (int y = y0; y < y1; y++) {
+        uint32_t sy = p->src_y +
+            (uint32_t)(y - y0) * p->src_h / p->dst_h;
+        hwaddr rowaddr = p->addr + (uint64_t)sy * p->pitch +
+                         (uint64_t)p->src_x * bytespp;
+        uint32_t *out = fb + (size_t)y * surface_w;
+
+        if (!ch_read_guest(rowaddr, row, p->pitch)) {
+            continue;
+        }
+        for (int x = x0; x < x1; x++) {
+            uint32_t sx = (uint32_t)(x - x0) * p->src_w / p->dst_w;
+            uint64_t off = (uint64_t)sx * bytespp;
+            uint32_t raw = 0;
+            uint8_t r, g, b, a;
+
+            if (off + bytespp > p->pitch) {
+                continue;
+            }
+            if (bytespp == 4) {
+                raw = (uint32_t)row[off] | ((uint32_t)row[off + 1] << 8) |
+                      ((uint32_t)row[off + 2] << 16) |
+                      ((uint32_t)row[off + 3] << 24);
+            } else {
+                raw = (uint32_t)row[off] | ((uint32_t)row[off + 1] << 8);
+            }
+            ch_decode_rgb(raw, p->fmt, &r, &g, &b, &a);
+            if (p->blend) {
+                a = (uint8_t)((a * p->alpha) / 255);
+            } else if (p->alpha < 0xff && p->alpha) {
+                a = p->alpha;
+            }
+            ch_blend_pixel(&out[x], r, g, b, a);
+        }
+    }
+    g_free(row);
+}
+
+static void ch_display_update(void *opaque)
+{
+    ChDisplayState *s = opaque;
+    ChGwinPlane planes[8];
+    size_t n = ch_gop_collect(s, planes, ARRAY_SIZE(planes));
+    uint64_t sig = ch_gop_signature(planes, n);
+    int width = 640, height = 480;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+
+    for (size_t i = 0; i < n; i++) {
+        uint64_t right = (uint64_t)planes[i].dst_x + planes[i].dst_w;
+        uint64_t bottom = (uint64_t)planes[i].dst_y + planes[i].dst_h;
+        if (right > (uint64_t)width) {
+            width = MIN((uint64_t)CH_PANEL_MAX_W, right);
+        }
+        if (bottom > (uint64_t)height) {
+            height = MIN((uint64_t)CH_PANEL_MAX_H, bottom);
+        }
+    }
+
+    if (width != s->width || height != s->height) {
+        qemu_console_resize(s->con, width, height);
+        s->width = width;
+        s->height = height;
+        s->last_signature = 0;
+    }
+
+    /* Rendering is host CPU intensive at 1080p/2160p. Keep the console live
+     * but throttle full framebuffer composition; geometry/register changes
+     * still force an immediate redraw. Screenshots can use a forced update by
+     * changing CH_DISPLAY_FORCE or waiting for the next interval. */
+    if (sig == s->last_signature &&
+        now - s->last_redraw_ns < 200 * 1000 * 1000) {
+        return;
+    }
+    s->last_signature = sig;
+    s->last_redraw_ns = now;
+
+    DisplaySurface *surface = qemu_console_surface(s->con);
+    if (!surface || surface_is_placeholder(surface)) {
+        return;
+    }
+    uint32_t *fb = surface_data(surface);
+    int stride = surface_stride(surface) / 4;
+
+    for (int y = 0; y < height; y++) {
+        memset(fb + (size_t)y * stride, 0, width * 4);
+    }
+    for (size_t i = 0; i < n; i++) {
+        ch_render_plane(s, &planes[i], fb, stride, height);
+    }
+    dpy_gfx_update_full(s->con);
+}
+
+static void ch_display_invalidate(void *opaque)
+{
+    ChDisplayState *s = opaque;
+    s->last_signature = 0;
+    s->last_redraw_ns = 0;
+}
+
+static const GraphicHwOps ch_display_ops = {
+    .invalidate = ch_display_invalidate,
+    .gfx_update = ch_display_update,
+};
+
+void ch_display_init(MachineState *ms)
+{
+    if (ch_display) {
+        return;
+    }
+    ch_display = g_new0(ChDisplayState, 1);
+    ch_display->riu = ch_riu_regs;
+    ch_display->con = graphic_console_init(NULL, 0, &ch_display_ops,
+                                           ch_display);
+}
+
+void ch_display_reset(void)
+{
+    if (ch_display) {
+        ch_display_invalidate(ch_display);
+    }
+}

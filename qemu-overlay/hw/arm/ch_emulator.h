@@ -158,6 +158,8 @@ void ch_rsa_reset(uint8_t *regs);
 /* Peripherals. */
 void ch_xiu_init(MachineState *ms);
 void ch_timer_init(MachineState *ms);
+void ch_display_init(MachineState *ms);
+void ch_display_reset(void);
 
 /* M7322 machine (ch_m7322.c), referenced by the shared mstar glue. */
 extern const MemoryRegionOps ch_m7322_riu_ops;

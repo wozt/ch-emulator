@@ -277,3 +277,27 @@ is not bit-exact hardware cryptography, but encryption/decryption remains
 self-consistent inside the emulator and, most importantly, the done bit is
 hardware-owned. Result: two AESDMA2 CBC operations complete and the stock boot
 again reaches `jump_to_console start!!` / `<< MStar >>#` with SMP=4.
+
+## Display subsystem — first synthetic pixels (2025-12-10)
+
+The panel-init data abort is no longer present after widening the XIU aperture
+(`4789e22`). The stock boot reaches panel initialization and `[bootlogo begin]`
+and then performs large boot-resource eMMC reads. No stock GOP programming had
+been observed yet at the first display validation point; the CPU appears to be
+in decode/processing rather than in the old abort path.
+
+A first native QEMU display pipeline is now implemented in
+`qemu-overlay/hw/arm/ch_display.c`: the machine creates a `QemuConsole`, scans
+the direct GOP/GWIN banks in the RIU backing store, reads enabled framebuffers
+from guest memory and composites them into a `DisplaySurface`.
+`DISPLAY_BACKEND=sdl` or `gtk` in `tools/sboot.sh` opens the corresponding
+native window while preserving the existing UART setup; the default remains
+`-display none`.
+
+The first hardware-independent validation passes: `tests/display_test.S`
+programs GOP0/GWIN0 and `tools/smoke_display.py` verifies an exact 640x480
+ARGB8888 colour-bar screendump headlessly (`CH-EMU DISPLAY COLORBAR OK`).
+This validates guest-memory scanout, framebuffer address decoding, pitch,
+pixel unpacking and QEMU console integration. It does not yet validate the
+stock firmware bootlogo, XC scaling, panel timing, VSync or all colour modes;
+see `docs/display-emulation.md` for the remaining model boundaries.

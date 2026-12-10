@@ -2,6 +2,7 @@
 """Prepare an isolated QEMU checkout and build the local overlay."""
 import argparse
 import hashlib
+import re
 from pathlib import Path
 import subprocess
 
@@ -11,7 +12,7 @@ BUILD = ROOT / 'build/qemu'
 TAG = 'v9.2.4'
 URL = 'https://gitlab.com/qemu-project/qemu.git'
 BOARD_SOURCES = ('ch_emulator.c', 'ch_fcie.c', 'ch_crypto.c',
-                 'ch_xiu.c', 'ch_timer.c', 'ch_m7322.c')
+                 'ch_xiu.c', 'ch_timer.c', 'ch_display.c', 'ch_m7322.c')
 LINE = ("arm_ss.add(when: 'CONFIG_PL011', if_true: files(%s))\n"
         % ', '.join(repr(s) for s in BOARD_SOURCES))
 ANCHOR = "hw_arch += {'arm': arm_ss}"
@@ -27,6 +28,14 @@ def run(*cmd, cwd=None):
 def install_overlay(source, overlay_dir):
     meson = source / 'hw/arm/meson.build'
     original = meson.read_text()
+    # Overlay migrations can add source files to the generated board line.
+    # Remove earlier generated ch-emulator entries before validating and
+    # inserting the current one; unrelated upstream entries are left intact.
+    generated = re.findall(
+        r"arm_ss\.add\(when: 'CONFIG_PL011', if_true: files\('ch_emulator\.c'[^\n]*\)\)\n",
+        original)
+    for entry in generated:
+        original = original.replace(entry, '', 1)
     if original.count(ANCHOR) != 1 or original.count(LINE) > 1:
         raise RuntimeError('Unexpected QEMU arm Meson layout; refusing modification')
     allowed = {

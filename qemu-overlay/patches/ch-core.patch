@@ -6,7 +6,7 @@ index 490234b..806843d 100644
  system_ss.add(when: 'CONFIG_VERSATILE', if_true: files('versatilepb.c'))
  system_ss.add(when: 'CONFIG_VEXPRESS', if_true: files('vexpress.c'))
  
-+arm_ss.add(when: 'CONFIG_PL011', if_true: files('ch_emulator.c', 'ch_fcie.c', 'ch_crypto.c', 'ch_xiu.c', 'ch_timer.c', 'ch_m7322.c'))
++arm_ss.add(when: 'CONFIG_PL011', if_true: files('ch_emulator.c', 'ch_fcie.c', 'ch_crypto.c', 'ch_xiu.c', 'ch_timer.c', 'ch_display.c', 'ch_m7322.c'))
  hw_arch += {'arm': arm_ss}
 diff --git a/system/memory.c b/system/memory.c
 index 85f6834..d625881 100644

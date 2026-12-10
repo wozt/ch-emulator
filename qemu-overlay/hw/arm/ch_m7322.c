@@ -511,6 +511,7 @@ void ch_m7322_reset(void *opaque)
 {
     uint8_t *regs = opaque;
     ch_mstar_reset(opaque);
+    ch_display_reset();
     regs[CH_FCIE_RST] = 1;
     ch_fcie_reset_state();
     ch_sha_reset_state(regs);
@@ -776,6 +777,7 @@ static void ch_m7322_start(MachineState *ms)
     ch_mstar_devices(ms, 3);
     ch_xiu_init(ms);
     ch_timer_init(ms);
+    ch_display_init(ms);
     if (getenv("CH_BSS_WATCH")) {
         ch_bss_host = memory_region_get_ram_ptr(ms->ram) + 0x103000;
         MemoryRegion *w = g_new0(MemoryRegion, 1);

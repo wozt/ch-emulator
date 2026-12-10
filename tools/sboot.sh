@@ -28,6 +28,9 @@
 #   PATCH_AUTH      1 applies the hardware-compatible runtime U-Boot auth
 #                   bypass after relocation (default: 1; set 0 for strict
 #                   secure-boot behaviour)
+#   DISPLAY_BACKEND QEMU display backend    (default: none; sdl or gtk opens
+#                   the native emulated-panel window while UART stays on the
+#                   configured serial output)
 #
 # No timeout: Ctrl+C stops QEMU cleanly.
 set -eu
@@ -49,6 +52,7 @@ PATCH_AUTH=${PATCH_AUTH:-1}
 UART_LOG=${UART_LOG:-}
 SERIAL=${SERIAL:-}
 TRACE_LOG=${TRACE_LOG:-$ROOT/logs/sboot-trace.log}
+DISPLAY_BACKEND=${DISPLAY_BACKEND:-none}
 
 mkdir -p "$(dirname "$TRACE_LOG")"
 if [ -z "$SERIAL" ]; then
@@ -74,7 +78,7 @@ export CH_EMMC_BOOT0=$EMMC_BOOT0
 export CH_EMMC_BOOT1=$EMMC_BOOT1
 
 args="-M ch-emulator-m7322 -accel tcg -m $QEMU_MEM -smp $SMP \
-    -display none -monitor none \
+    -display $DISPLAY_BACKEND -monitor none \
     -serial $SERIAL -nic none -no-reboot \
     -d unimp,guest_errors -D $TRACE_LOG \
     -device loader,file=$SBOOT_BIN,addr=0x1fc00000,force-raw=on"
