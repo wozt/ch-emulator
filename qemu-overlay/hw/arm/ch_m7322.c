@@ -64,15 +64,16 @@ static QEMUTimer *ch_m7322_kick_timer;
 
 /* BL31 secondary-release bridge. The primary CPU releases secondary cores
  * by writing {target_pc, 0xfac0|cpuid} into the MCT mailbox (MCT pointer in
- * [0x20080000], flag at MCT+4) and waiting for an acknowledgement. The
- * released core then re-enters BL31 which spins on a *fixed* per-core wait
- * flag at 0x5e81f244 expecting the same 0xfac0|cpuid value. On real hardware
- * those two locations are the same physical mailbox; in this layout the MCT
- * mailbox (DRAM) and the BL31 wait flag differ, so the release value never
- * reaches the spinning core and every core deadlocks. Mirror the primary's
- * release value onto the BL31 wait flag so the handshake can complete. */
-#define CH_BL31_WAIT_FLAG 0x5e81f244ULL
-#define CH_MCTPTR_ADDR    0x20080000ULL
+ * [0x20080000], flag at MCT+4) and waiting for MCT+4 to be cleared as an
+ * acknowledgement. The released core then re-enters BL31 which spins on a
+ * fixed wait slot at 0x5e81f240/0x5e81f244 expecting the same target/id pair.
+ * On real hardware those two locations are the same physical mailbox; in this
+ * layout the MCT mailbox (DRAM) and the BL31 wait slot differ. Bridge both
+ * directions: deliver target/id to BL31, then mirror the consumer's clear
+ * back to MCT so the primary releases the next core. */
+#define CH_BL31_WAIT_TARGET 0x5e81f240ULL
+#define CH_BL31_WAIT_FLAG   0x5e81f244ULL
+#define CH_MCTPTR_ADDR      0x20080000ULL
 
 static uint32_t ch_ldw(uint64_t addr)
 {
@@ -88,22 +89,66 @@ static void ch_stw(uint64_t addr, uint32_t v)
                      (uint8_t *)&v, sizeof(v), true);
 }
 
+static bool ch_bl31_release_pending;
+static uint32_t ch_bl31_release_id;
+
 static void ch_m7322_bridge_release(void)
 {
     uint32_t mct = ch_ldw(CH_MCTPTR_ADDR);
-    uint32_t val;
+    uint32_t mct_id;
+    uint32_t wait_id;
 
     if (mct == 0) {
+        ch_bl31_release_pending = false;
         return;
     }
-    val = ch_ldw((uint64_t)mct + 4);
-    /* Release values are 0xfac0|cpuid for the small cpu index range. The
-     * released core reads its jump target from 0x5e81f240 alongside the
-     * flag, so mirror both words of the mailbox slot. */
-    if ((val & 0xfff0) == 0xfac0 && ch_ldw(CH_BL31_WAIT_FLAG) != val) {
-        ch_stw(CH_BL31_WAIT_FLAG - 4, ch_ldw((uint64_t)mct));
-        ch_stw(CH_BL31_WAIT_FLAG, val);
+
+    mct_id = ch_ldw((uint64_t)mct + 4);
+    wait_id = ch_ldw(CH_BL31_WAIT_FLAG);
+
+    if (!ch_bl31_release_pending) {
+        uint32_t mct_target;
+
+        /* Release values are 0xfac0|cpuid for the small cpu index range.
+         * Write the jump target before the id, matching the primary's own
+         * mailbox ordering. */
+        if ((mct_id & 0xfff0) != 0xfac0) {
+            return;
+        }
+        mct_target = ch_ldw((uint64_t)mct);
+        if (mct_target == 0) {
+            return;
+        }
+        ch_stw(CH_BL31_WAIT_TARGET, mct_target);
+        ch_stw(CH_BL31_WAIT_FLAG, mct_id);
+        ch_bl31_release_id = mct_id;
+        ch_bl31_release_pending = true;
+        return;
     }
+
+    if (mct_id != ch_bl31_release_id) {
+        /* The primary timed out or rewrote the slot independently. Drop the
+         * generation and resynchronize on the next poll rather than acting on
+         * a stale acknowledgement. */
+        ch_bl31_release_pending = false;
+        return;
+    }
+
+    if (wait_id != 0) {
+        if (wait_id != ch_bl31_release_id) {
+            ch_bl31_release_pending = false;
+        }
+        return;
+    }
+
+    /* The BL31 consumer clears its target word first and the id flag after
+     * cache maintenance. Once the id is clear the core has copied the target
+     * into a register, so it is safe to retire both halves of the MCT slot.
+     * Clearing MCT+4 is the acknowledgement the primary actually polls;
+     * clearing MCT+0 preserves the documented target-word ack shape. */
+    ch_stw((uint64_t)mct, 0);
+    ch_stw((uint64_t)mct + 4, 0);
+    ch_bl31_release_pending = false;
 }
 
 static void ch_m7322_kick_cb(void *opaque)
