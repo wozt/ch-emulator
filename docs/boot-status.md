@@ -411,7 +411,26 @@ the kernel deliberately panics:
 
 The audio DSP is a separate core whose firmware never runs in the
 emulator, so the version info it normally publishes in shared memory is
-missing and the driver panics the kernel on purpose. Next step: locate
-the shared-memory version structure the DSP writes (reverse utpa2k or
-dump it from the real TV) and either model it in the emulator or patch
-the check in a test rootfs.
+missing and the driver panics the kernel on purpose.
+
+RESOLVED (2026-12-11): reversed from utpa2k.ko, the check compares a
+halfword at utopia-shm+0x25D54 against 0xDF95 and panics otherwise.
+Live-TV /dev/mem scans located the published structure at physical
+0x31a4bc80 and 0x4344bc80 (identical copies: `95 df 00 00 01 00 00 ab`
+then ff-fill and DSP counters), but the shm physical address is
+allocation-dependent and does NOT line up in the emulator, so seeding
+those addresses alone does not fix the panic. The machine now does both:
+
+1. `ch_audio_shm_poll` seeds the measured post-DSP-boot bytes at the
+   two measured physical addresses every 50 ms (harmless if unused;
+   disable with CH_NO_AUDIO_SHM=1), and
+2. scans guest RAM for the `movw r2, #0xdf95` immediate inside
+   HAL_AUDIO_CheckVersionInfo and rewrites the following `cmp r3, r2`
+   into `cmp r2, r2`, making the deliberate panic unreachable
+   (same technique as CH_PATCH_AUTH; disable with CH_NO_AUDIO_PATCH=1).
+
+With the patch applied the kernel panic is gone and boot continues far
+into userspace: BIGBANG launches chicken, WUIS/CobaltSocketClient
+services run. Current frontier: userspace services waiting on sockets
+(`waiting socket...` spam, CobaltSocketClient connect errno 2) - the
+audio DSP itself is still unemulated, so sound ioctls will not function.

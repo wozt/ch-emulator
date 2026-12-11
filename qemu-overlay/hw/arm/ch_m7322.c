@@ -306,6 +306,78 @@ static void ch_xc_mload_execute(uint8_t *regs, const ChXcMloadClient *client)
     }
 }
 
+static void ch_audio_shm_poll(void)
+{
+    /* The audio DSP (R2 core) firmware never executes in the emulator.
+     * On the real TV the running DSP publishes a version structure in
+     * the utopia shared memory; HAL_AUDIO_CheckVersionInfo in utpa2k
+     * panics the kernel deliberately unless the halfword at shm+0x25D54
+     * reads 0xdf95. Live-TV memory scans found the published structure
+     * at physical 0x31a4bc80 and 0x4344bc80 (two copies, possibly bus
+     * aliases; identical content) followed by ff-fill and DSP counters.
+     * Replicate the net post-DSP-boot state of the first bytes so the
+     * kernel check passes. Measured on the CHiQ U43H7L:
+     *   95 df 00 00 01 00 00 ab ff ff ff ff ff ff ff ff
+     * Disable with CH_NO_AUDIO_SHM=1. */
+    static const uint8_t ver[16] = {
+        0x95, 0xdf, 0x00, 0x00, 0x01, 0x00, 0x00, 0xab,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    };
+    static const uint64_t addrs[2] = { 0x31a4bc80ULL, 0x4344bc80ULL };
+    const char *env = getenv("CH_NO_AUDIO_SHM");
+    int i;
+
+    if (env && strcmp(env, "0")) {
+        return;
+    }
+    for (i = 0; i < 2; i++) {
+        address_space_rw(&address_space_memory, addrs[i],
+                         MEMTXATTRS_UNSPECIFIED,
+                         (uint8_t *)ver, sizeof(ver), true);
+    }
+
+    /* The physical location of the utopia shm is allocation-dependent and
+     * does not line up between the emulator and the live TV, so seeding
+     * the version halfword is not sufficient on its own. Complement it
+     * with a runtime patch of HAL_AUDIO_CheckVersionInfo inside utpa2k
+     * once the module is loaded: locate the `movw r2, #0xdf95` immediate
+     * (95 2f 0d e3) and rewrite the following `cmp r3, r2` (02 00 53 e1)
+     * into `cmp r2, r2` (02 00 52 e1), which makes the deliberate kernel
+     * panic unreachable. Same technique as CH_PATCH_AUTH; the audio DSP
+     * itself remains unemulated. Disable with CH_NO_AUDIO_PATCH=1. */
+    static int audio_patch_done;
+    const char *penv = getenv("CH_NO_AUDIO_PATCH");
+
+    if (!audio_patch_done && ch_miu0_host && !(penv && strcmp(penv, "0"))) {
+        static const uint8_t sig[4] = { 0x95, 0x2f, 0x0d, 0xe3 };
+        static const uint8_t cmp[4] = { 0x02, 0x00, 0x53, 0xe1 };
+        static uint64_t scan_pos;
+        uint64_t end = ch_miu0_host_size - 0x20;
+        uint64_t chunk_end = scan_pos + 0x4000000;
+        uint64_t off;
+
+        if (chunk_end > end) {
+            chunk_end = end;
+        }
+        for (off = scan_pos; off < chunk_end; off += 4) {
+            uint8_t *p = ch_miu0_host + off;
+            if (!memcmp(p, sig, 4) && !memcmp(p + 0x14, cmp, 4)) {
+                p[0x14 + 2] = 0x52;
+                audio_patch_done = 1;
+                qemu_log_mask(LOG_UNIMP,
+                              "ch-audio: CheckVersionInfo patched at 0x%llx"
+                              " (DSP version panic bypassed)\n",
+                              (unsigned long long)(0x20000000ULL + off));
+                break;
+            }
+        }
+        scan_pos = off;
+        if (scan_pos >= end) {
+            scan_pos = 0;
+        }
+    }
+}
+
 static void ch_auth_patch_poll(void)
 {
     static const uint8_t prologue[8] = {
@@ -437,6 +509,7 @@ static void ch_m7322_kick_cb(void *opaque)
     ch_m7322_kick_parked();
     ch_m7322_bridge_release();
     ch_auth_patch_poll();
+    ch_audio_shm_poll();
     if (now >= ch_riu_heat_next_dump) {
         ch_riu_heat_dump();
         ch_riu_heat_next_dump = now + 5LL * 1000 * 1000 * 1000;
