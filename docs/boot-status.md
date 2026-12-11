@@ -378,3 +378,40 @@ New frontier (post-auth failures, in boot order):
 Root causes still open from before: GE MMA/IOVA translation never learns
 mappings (vendor OP-TEE wire format undecoded; the kernel-overlap guard
 still does the protective work), UART input path not functional.
+
+## Update 2026-12-11 — userspace reached; IR-phase stall analyzed; audio panic frontier
+
+The boot is **not stuck** after `[IR_DEBUG] mstar_ir_balance_file_clean`:
+it pauses for a reproducible ~120 host-seconds (~623 guest-seconds, the
+guest clock runs about 5x fast during idle phases) and then continues
+through init, e2fsck, service startup (`Join success` for SystemService,
+MountService, VoldService, NetworkService, tee-supplicant) and into the
+TV middleware. On the real TV this phase is instant.
+
+Stall analysis (open): the stall is timeout-bound and reproducible
+(628.2 guest seconds at `start init` every time). PC sampling showed a
+kernel thread inside the mstar I2C retry loop, and the MMIO heatmap
+showed sustained ~22k/s polling of GPIO54/55_IN plus SDIO0/FCIE traffic.
+However neither the MIIC FSM model nor the GPIO54/55 pull-up model nor
+forcing the input bits high removes the stall, and memory scans found no
+thread permanently inside the I2C code. The GPIO input polling may be a
+red herring (a background keypad/IR thread); the actual waiter is
+unidentified. Likely candidates: IR decoder firmware handshake, or a
+clock/timer drift artifact (guest time advances ~5x faster than host
+time, so every msleep-based timeout is compressed — investigate the
+arch-timer frequency reported to the kernel).
+
+New frontier after the stall: the boot reaches audio initialization and
+the kernel deliberately panics:
+
+    Kernel panic - not syncing: mstar panic
+    HAL_AUDIO_CheckVersionInfo+0xd0/0x178 [utpa2k]
+    MDrv_SOUND_Init -> _MApi_AUDIO_Initialize -> AUDIOIoctl
+    Comm: InitSSoundthrea
+
+The audio DSP is a separate core whose firmware never runs in the
+emulator, so the version info it normally publishes in shared memory is
+missing and the driver panics the kernel on purpose. Next step: locate
+the shared-memory version structure the DSP writes (reverse utpa2k or
+dump it from the real TV) and either model it in the emulator or patch
+the check in a test rootfs.
