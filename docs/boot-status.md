@@ -434,3 +434,37 @@ into userspace: BIGBANG launches chicken, WUIS/CobaltSocketClient
 services run. Current frontier: userspace services waiting on sockets
 (`waiting socket...` spam, CobaltSocketClient connect errno 2) - the
 audio DSP itself is still unemulated, so sound ioctls will not function.
+
+## Post-audio-panic userspace state (2026-12-11, commit 29284c7)
+
+With the audio version-check bypassed the boot runs panic-free deep into
+userspace (BIGBANG launches chicken, Cobalt/WUIS services, MNGR app
+manager auto-starts applications). Three emulator-specific defect loops
+dominate the UART log afterwards; none of them occur on the real TV
+(verified against analysis/logs/rb.log):
+
+1. `waiting socket...` (~95% of the log) — printed by the MountNotifier
+   thread inside libmsrv_common.so (near "ERROR! fail to run mount
+   notifier thread", /sys/block scanning and EV_MOUNT_NOTIFIER posts).
+   On the real TV it appears only 4 times transiently. Presumably a
+   netlink/uevent or service socket that never becomes ready.
+2. `[irserv] starting dev=/dev/input/event0` every ~12.5 s — irserv
+   restart loop. Zero occurrences on the real TV. No input device is
+   ever registered by the kernel in the emulator (no `input:` lines at
+   all), so /dev/input/event0 has no driver behind it. Note: the IR
+   stall theory connecting this to `mstar_ir_balance_file_clean` is
+   disproven — on the real TV no "end" print follows either, the
+   function is just a synchronous file deletion.
+3. `NNNN write fail = X` interleaved with Cobalt mstar_setting.cc log
+   lines — inside the browser engine processes; also absent on TV.
+
+Other observed userspace noise: libTTSClient.so missing (probably also
+on stock), insmod ntfs-3g.ko missing, TEES teefs_path.ini missing.
+
+Useful facts: the rootfs starts dropbear sshd and a bindshell on TCP
+:2323, but the machine is launched with `-nic none` so neither is
+reachable; UART RX injection into the guest shell does not currently
+work (uart-input.sock bytes never reach the shell — UART rx path in
+the machine is unimplemented). Live inspection of the guest therefore
+still has no channel; fixing UART RX or adding a network device are
+the two candidate enablers.
