@@ -125,7 +125,7 @@ fi
 
 args="-M ch-emulator-m7322 -accel tcg -m $QEMU_MEM -smp $SMP \
     -display $DISPLAY_BACKEND $monitor_args \
-    -serial $SERIAL -nic none -no-reboot \
+    -serial $SERIAL -netdev user,id=ch-net0,hostfwd=tcp::${SSH_HOSTFWD_PORT:-2222}-:22 -no-reboot \
     -d unimp,guest_errors -D $TRACE_LOG \
     -device loader,file=$SBOOT_BIN,addr=0x1fc00000,force-raw=on"
 i=0

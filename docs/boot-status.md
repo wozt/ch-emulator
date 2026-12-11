@@ -631,3 +631,80 @@ observes the level and the interrupt is always lost. Interrupts must be
 level-held until the guest acknowledges (for IR: held while the fifo is
 non-empty, dropped when the driver pops). The same root cause explains
 why the pulsed GOP vsync never reaches the GFLIP handler either.
+
+
+## 2026-12-11 late — UART input + mmc scan investigation
+
+### UART input: works end-to-end but RX irq delivery is erratic
+- Wiring validated: GIC irq 32 = pin 0 (32 - GIC_INTERNAL), kernel boot log shows
+  `serial8250: ttyS0 at I/O 0xfd201300 (irq = 32) is a 16550`.
+- Instrumentation (temporary, vendor/qemu/hw/char/serial.c, gated by
+  CH_SERIAL_TRACE env): `ch-serialrx` / `ch-serialirq` in the -D trace log.
+- Input chain relay(uart_timestamp.py) -> qemu unix chardev -> serial.c works:
+  injected bytes reach serial_receive1, IER=0x05 (RDI+RLSI armed by kernel).
+- PROOF input reaches the guest shell: after boot, the ttyS0 shell executed
+  buffered injections (`-/bin/sh: @echo: not found`, `./BrickTerminator:
+  Permission denied` lines at shell start).
+- PROBLEM: RX bytes pile up in the hardware fifo (fifo=13 seen) and are
+  drained only in bursts. Hypothesis: RX irq (iir 0x04/0x0c) does not get
+  serviced promptly by the kernel; input is processed when the kernel enters
+  the shared irq line handler for TX(0x02) reasons. CTI raises DO occur
+  (41 iir=0x0c raises in trace) but draining lags. Suspects: CTI fifo timeout
+  timer behavior in qemu serial.c, GIC edge config (TV shows irq32 Edge),
+  or tx/rx irq priority interplay. NOT yet fixed.
+- Test procedure: inject via UART_INPUT_SOCK, drain tty junk with ~30
+  newlines, then send commands. Probe script at /tmp/probe.sh.
+
+### mmc scan stall: 624s of total fcie silence, then instant scan
+- Scan-trace instrumentation (transition-filtered, CH_SCAN_TRACE env,
+  window RIU offsets 0x2225f0..0x222700) proves: after probe-time accesses
+  (guest ~1-2s) the driver does NOT touch fcie hardware AT ALL for 624s;
+  then the scan runs and completes instantly, no retries.
+- Conclusion: not an fcie command-completion/irq problem. The delay is in
+  probe or scan triggering BEFORE hardware access — suspect clock/power
+  waits in CLKGEN/PM registers outside the fcie window, or a fixed ~600s
+  timeout. Driver source found: analysis/sdk/amazon-mstar-t22/kernel/
+  mstar/t22/4.9/drivers/mstar2/drv/mmc/mstar_mci_v5.c (mstar_mci, eMMC
+  share-IP with sdio, eMMC_LockFCIE mechanism, async probe likely).
+- Note the probe has `while(1)` if FCIE_RESERVED_FOR_SW != driver version —
+  NOT the current failure (scan does complete), but check this register on
+  future boots.
+- Kernel initcalls all complete by guest 2.8s (probe likely async).
+
+## 2026-12-11 — EMAC/Albany ethernet model, first implementation
+
+Reverse engineering of the stock kernel tree confirmed that the U43H7L uses
+the MStar EMAC v3 driver (`mdrv_emac_v3.c`) with `CONFIG_ETHERNET_ALBANY=y`,
+`CONFIG_EMAC_TX_4_QUEUE=y`, memcpy RX descriptors and delayed RX interrupts.
+Relevant hardware facts:
+
+- classic EMAC registers live in XIU32 bank 0x1d21 (RIU bytes 0x3a4200+),
+  logical offsets doubled;
+- Julian extension registers live in XIU16 bank 0x1020 (RIU bytes
+  0x204000+), with 16-bit halves four bytes apart;
+- the internal Albany PHY is directly memory-mapped at bank 0x32
+  (RIU bytes 0x6400+), one u32 per MII register;
+- ethernet is linux irq 41, hence QEMU GIC input pin 9;
+- TX in the stock configuration writes a MIU0-relative buffer address to TAR
+  and the length to TCR; RX uses 256 pairs of `{addr,size}` descriptors,
+  `addr bit0=DONE`, `bit1=WRAP`, and packet lengths include four FCS bytes.
+
+`ch_m7322.c` now implements a first functional model: probe/register storage,
+Albany PHY link-up/autonegotiation-complete responses, synchronous TAR/TCR TX
+to a QEMU netdev, RX descriptor population, read-clear ISR, inverted IMR
+semantics, delayed RX interrupt status, and level-held irq delivery.
+`tools/start.sh` now creates `-netdev user,id=ch-net0,hostfwd=tcp::2222-:22`
+(`SSH_HOSTFWD_PORT` overrides the host port).
+
+QEMU in this tree did not have slirp compiled in. libslirp 4.7.0 was built
+locally under `build/libslirp-install` (not committed), QEMU was reconfigured
+with `--enable-slirp` and an rpath to that local library, and rebuilt
+successfully.
+
+Validation is in progress. A boot was started with the netdev attached
+(`ch-emac: attached to netdev ch-net0`) and slirp listens on host port 2222,
+but the guest had not reached the ethernet probe/userspace yet. The same boot
+currently shows repeated rcu_preempt stalls after RTC init; it is not yet
+known whether this is unrelated host contention/known boot behaviour or a
+regression. Do not treat SSH hostfwd acceptance alone as guest SSH success:
+slirp accepts the host connection before the guest endpoint exists.

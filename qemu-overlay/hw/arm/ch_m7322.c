@@ -1,6 +1,7 @@
 #include "ch_emulator.h"
 #include "target/arm/internals.h"
 #include "sysemu/tcg.h"
+#include "net/net.h"
 
 void helper_rebuild_hflags_a64(CPUARMState *env, int el);
 
@@ -655,11 +656,475 @@ static void ch_fcie_update_irq(uint8_t *regs)
     }
 }
 
+/* Transition-filtered timestamped trace for mmc-scan diagnosis: logs
+ * accesses to the fcie completion/irq registers only when the value
+ * changes or 5 host-seconds elapsed, so polling loops produce a sparse
+ * timeline instead of millions of lines. */
+static void ch_scan_trace(const char *tag, hwaddr offset, uint64_t value,
+                          bool is_write)
+{
+    static uint64_t last_val[16];
+    static int64_t last_ts[16];
+    static unsigned n;
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_HOST);
+    unsigned slot = (unsigned)((offset & 0xff) / 4) & 15;
+
+    if (!getenv("CH_SCAN_TRACE")) {
+        return;
+    }
+    if (last_val[slot] != value || now - last_ts[slot] > 5000) {
+        qemu_log_mask(LOG_UNIMP,
+                      "scan-trace: t=%ldms %s off=0x%lx val=0x%lx n=%u\n",
+                      (long)now, is_write ? "wr" : "rd", (unsigned long)offset,
+                      (unsigned long)value, n);
+        last_val[slot] = value;
+        last_ts[slot] = now;
+        n++;
+    }
+}
+
+
+/* MStar EMAC v3 / Albany embedded PHY. The register block is split across
+ * two RIU banks: the classic Cadence-style u32 registers use the XIU32
+ * bank (each logical offset doubled), while the Julian extension registers
+ * use the XIU16 bank with 16-bit halves four bytes apart. DMA addresses
+ * programmed into TAR/RBQP are MIU0-relative bus addresses. */
+#define CH_EMAC_XIU16_BASE 0x204000
+#define CH_EMAC_XIU32_BASE 0x3a4200
+#define CH_EMAC_ALBANY_BASE 0x006400
+#define CH_EMAC32(x) (CH_EMAC_XIU32_BASE + (hwaddr)(x) * 2)
+#define CH_EMAC16(x) (CH_EMAC_XIU16_BASE + (hwaddr)(x) * 2)
+
+#define CH_EMAC_CTL 0x00
+#define CH_EMAC_CFG 0x04
+#define CH_EMAC_SR  0x08
+#define CH_EMAC_TAR 0x0c
+#define CH_EMAC_TCR 0x10
+#define CH_EMAC_TSR 0x14
+#define CH_EMAC_RBQP 0x18
+#define CH_EMAC_BUFF 0x1c
+#define CH_EMAC_RSR 0x20
+#define CH_EMAC_ISR 0x24
+#define CH_EMAC_IER 0x28
+#define CH_EMAC_IDR 0x2c
+#define CH_EMAC_IMR 0x30
+#define CH_EMAC_MAN 0x34
+#define CH_EMAC_FRA 0x40
+#define CH_EMAC_OK  0x4c
+#define CH_EMAC_CFG2 0x100
+#define CH_EMAC_CFG3 0x104
+#define CH_EMAC_RX_DELAY_STATUS 0x108
+
+#define CH_EMAC_CTL_RE 0x4
+#define CH_EMAC_CTL_TE 0x8
+#define CH_EMAC_SR_MDIO 0x2
+#define CH_EMAC_SR_IDLE 0x4
+#define CH_EMAC_TSR_IDLE_BITS 0x1ff8
+#define CH_EMAC_TSR_COMP 0x20
+#define CH_EMAC_INT_DONE 0x001
+#define CH_EMAC_INT_RCOM 0x002
+#define CH_EMAC_INT_RBNA 0x004
+#define CH_EMAC_INT_TCOM 0x080
+#define CH_EMAC_INT_MASK 0xdff
+#define CH_EMAC_DESC_DONE 0x1
+#define CH_EMAC_DESC_WRAP 0x2
+#define CH_EMAC_RX_DESCS 256
+#define CH_EMAC_RX_BUFF_SIZE 0x800
+
+typedef struct ChEmacState {
+    NetClientState *nc;
+    qemu_irq irq;
+    uint32_t ctl, cfg, tar, tcr, tsr, rbqp, buff, rsr;
+    uint32_t isr, imr, man, fra, rx_ok;
+    uint32_t cfg2, cfg3, delay_status;
+    bool rx_pending;
+    unsigned rx_next;
+} ChEmacState;
+
+static ChEmacState ch_emac;
+
+static uint32_t ch_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void ch_st32(uint8_t *p, uint32_t v)
+{
+    p[0] = v;
+    p[1] = v >> 8;
+    p[2] = v >> 16;
+    p[3] = v >> 24;
+}
+
+static bool ch_overlap(hwaddr offset, unsigned size, hwaddr base, unsigned len)
+{
+    return offset < base + len && offset + size > base;
+}
+
+static uint32_t ch_emac_xiu16_read(uint8_t *regs, uint32_t logical)
+{
+    hwaddr p = CH_EMAC16(logical);
+    return (ch_le32(regs + p) & 0xffff) |
+           ((ch_le32(regs + p + 4) & 0xffff) << 16);
+}
+
+static void ch_emac_update_irq(void)
+{
+    bool active;
+
+    if (!ch_emac.irq) {
+        return;
+    }
+    active = !!(ch_emac.isr & ~ch_emac.imr & CH_EMAC_INT_MASK);
+    if ((ch_emac.cfg3 & 0x80) && (ch_emac.delay_status & 0x8000)) {
+        active = true;
+    }
+    if (ch_emac.cfg3 & 0x1) {
+        active = false;
+    }
+    if (ch_emac.cfg3 & 0x2) {
+        active = true;
+    }
+    qemu_set_irq(ch_emac.irq, active);
+}
+
+static bool ch_emac_rx_done_pending(void)
+{
+    if (!ch_miu0_host || ch_emac.rbqp > ch_miu0_host_size ||
+        CH_EMAC_RX_DESCS * 8 > ch_miu0_host_size - ch_emac.rbqp) {
+        return false;
+    }
+    for (unsigned i = 0; i < CH_EMAC_RX_DESCS; i++) {
+        uint8_t *d = ch_miu0_host + ch_emac.rbqp + i * 8;
+        if (ch_le32(d) & CH_EMAC_DESC_DONE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ch_emac_tx_complete(void)
+{
+    unsigned len = ch_emac.tcr & 0x7ff;
+
+    if (!len) {
+        return;
+    }
+    if (ch_miu0_host && ch_emac.tar < ch_miu0_host_size &&
+        len <= ch_miu0_host_size - ch_emac.tar) {
+        if (ch_emac.nc) {
+            qemu_send_packet(ch_emac.nc, ch_miu0_host + ch_emac.tar, len);
+        }
+        ch_emac.fra++;
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "ch-emac: invalid TX dma tar=0x%x len=%u\n",
+                      ch_emac.tar, len);
+    }
+    ch_emac.tsr |= CH_EMAC_TSR_COMP | CH_EMAC_TSR_IDLE_BITS;
+    ch_emac.isr |= CH_EMAC_INT_TCOM;
+    ch_emac_update_irq();
+}
+
+static ssize_t ch_emac_receive(NetClientState *nc, const uint8_t *buf,
+                               size_t size)
+{
+    uint8_t *frame = (uint8_t *)buf;
+    uint8_t padded[1600];
+    size_t wire_len = size;
+
+    (void)nc;
+    if (wire_len < 60) {
+        memset(padded, 0, 60);
+        memcpy(padded, buf, wire_len);
+        frame = padded;
+        wire_len = 60;
+    }
+    if (!(ch_emac.ctl & CH_EMAC_CTL_RE) || !ch_emac.rbqp ||
+        !ch_miu0_host || wire_len + 4 > CH_EMAC_RX_BUFF_SIZE) {
+        return size;
+    }
+    if (ch_emac.rbqp > ch_miu0_host_size ||
+        CH_EMAC_RX_DESCS * 8 > ch_miu0_host_size - ch_emac.rbqp) {
+        return size;
+    }
+
+    for (unsigned n = 0; n < CH_EMAC_RX_DESCS; n++) {
+        unsigned idx = (ch_emac.rx_next + n) % CH_EMAC_RX_DESCS;
+        uint8_t *d = ch_miu0_host + ch_emac.rbqp + idx * 8;
+        uint32_t a = ch_le32(d);
+        uint32_t buf_miu;
+        if (a & CH_EMAC_DESC_DONE) {
+            continue;
+        }
+        buf_miu = a & ~(CH_EMAC_DESC_DONE | CH_EMAC_DESC_WRAP);
+        if (buf_miu > ch_miu0_host_size ||
+            wire_len + 4 > ch_miu0_host_size - buf_miu) {
+            break;
+        }
+        memcpy(ch_miu0_host + buf_miu, frame, wire_len);
+        memset(ch_miu0_host + buf_miu + wire_len, 0, 4);
+        /* The hardware-visible length includes the four FCS bytes. */
+        ch_st32(d + 4, (uint32_t)(wire_len + 4));
+        ch_st32(d, a | CH_EMAC_DESC_DONE);
+        ch_emac.rx_next = (idx + 1) % CH_EMAC_RX_DESCS;
+        ch_emac.rx_pending = true;
+        ch_emac.rx_ok++;
+        ch_emac.rsr |= 0x2;
+        ch_emac.isr |= CH_EMAC_INT_RCOM;
+        if (ch_emac.cfg3 & 0x80) {
+            ch_emac.delay_status |= 0x8000;
+        }
+        ch_emac_update_irq();
+        return size;
+    }
+
+    ch_emac.rsr |= 0x8;
+    ch_emac.isr |= CH_EMAC_INT_RBNA;
+    ch_emac_update_irq();
+    return size;
+}
+
+static NetClientInfo ch_emac_net_info = {
+    .type = NET_CLIENT_DRIVER_NIC,
+    .size = sizeof(NetClientState),
+    .receive = ch_emac_receive,
+};
+
+static void ch_emac_reset(void)
+{
+    NetClientState *nc = ch_emac.nc;
+    qemu_irq irq = ch_emac.irq;
+
+    memset(&ch_emac, 0, sizeof(ch_emac));
+    ch_emac.nc = nc;
+    ch_emac.irq = irq;
+    ch_emac.imr = 0xffffffff;
+    ch_emac.tsr = CH_EMAC_TSR_IDLE_BITS;
+    if (irq) {
+        qemu_set_irq(irq, 0);
+    }
+}
+
+static void ch_emac_init(void)
+{
+    const char *id = getenv("CH_NETDEV");
+    NetClientState *peer;
+
+    if (!id || !*id) {
+        id = "ch-net0";
+    }
+    peer = qemu_find_netdev(id);
+    if (!peer) {
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-emac: netdev %s absent, ethernet link down\n", id);
+        ch_emac_reset();
+        return;
+    }
+    ch_emac.nc = qemu_new_net_client(&ch_emac_net_info, peer,
+                                     "ch-emac", "ch-emac0");
+    qemu_log_mask(LOG_UNIMP, "ch-emac: attached to netdev %s\n", id);
+    ch_emac_reset();
+}
+
+/* Merge one architectural u32 value into a byte-lane read result. Only the
+ * overlapping lanes are replaced so unaligned/narrow guest accesses retain
+ * the backing-store bytes outside the register. */
+static void ch_emac_overlay_u32(hwaddr offset, unsigned size, hwaddr reg,
+                                uint32_t rv, uint64_t *value)
+{
+    for (unsigned i = 0; i < size; i++) {
+        hwaddr a = offset + i;
+        if (a >= reg && a < reg + 4) {
+            unsigned lane = a - reg;
+            *value = (*value & ~(0xffULL << (8 * i))) |
+                     ((uint64_t)((rv >> (8 * lane)) & 0xff) << (8 * i));
+        }
+    }
+}
+
+static uint64_t ch_emac_read_adjust(uint8_t *regs, hwaddr offset,
+                                    unsigned size, uint64_t value)
+{
+    struct {
+        uint32_t logical;
+        uint32_t value;
+    } low[] = {
+        { CH_EMAC_CTL, ch_emac.ctl },
+        { CH_EMAC_CFG, ch_emac.cfg },
+        { CH_EMAC_SR, CH_EMAC_SR_MDIO | CH_EMAC_SR_IDLE },
+        { CH_EMAC_TAR, ch_emac.tar },
+        { CH_EMAC_TCR, ch_emac.tcr },
+        { CH_EMAC_TSR, ch_emac.tsr | CH_EMAC_TSR_IDLE_BITS },
+        { CH_EMAC_RBQP, ch_emac.rbqp },
+        { CH_EMAC_BUFF, ch_emac.buff },
+        { CH_EMAC_RSR, ch_emac.rsr },
+        { CH_EMAC_IER, ~ch_emac.imr },
+        { CH_EMAC_IDR, ch_emac.imr },
+        { CH_EMAC_IMR, ch_emac.imr },
+        { CH_EMAC_MAN, ch_emac.man },
+        { CH_EMAC_FRA, ch_emac.fra },
+        { CH_EMAC_OK, ch_emac.rx_ok },
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(low); i++) {
+        ch_emac_overlay_u32(offset, size, CH_EMAC32(low[i].logical),
+                            low[i].value, &value);
+    }
+
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_ISR), 4)) {
+        uint32_t isr = ch_emac.isr;
+        ch_emac_overlay_u32(offset, size, CH_EMAC32(CH_EMAC_ISR), isr, &value);
+        /* The Cadence-style interrupt status register is read-clear. */
+        ch_emac.isr = 0;
+        ch_emac_update_irq();
+    }
+
+    /* XIU16 Julian configuration registers are naturally backed by the RIU
+     * byte store; keep the cached copies synchronized for irq logic. */
+    if (ch_overlap(offset, size, CH_EMAC16(CH_EMAC_CFG3), 8)) {
+        uint32_t cfg3 = ch_emac_xiu16_read(regs, CH_EMAC_CFG3);
+        ch_emac_overlay_u32(offset, size, CH_EMAC16(CH_EMAC_CFG3),
+                            cfg3 & 0xffff, &value);
+    }
+    if (ch_overlap(offset, size, CH_EMAC16(CH_EMAC_RX_DELAY_STATUS), 8)) {
+        uint32_t ds = ch_emac.delay_status;
+        ch_emac_overlay_u32(offset, size,
+                            CH_EMAC16(CH_EMAC_RX_DELAY_STATUS), ds, &value);
+        ch_emac.delay_status &= ~0x8000;
+        ch_emac_update_irq();
+    }
+
+    /* Albany embedded PHY MMIO: one u32 per MII register at +4*n. Report a
+     * permanently linked 100/full PHY with completed autonegotiation. */
+    if (offset < CH_EMAC_ALBANY_BASE + 0x80 &&
+        offset + size > CH_EMAC_ALBANY_BASE) {
+        for (unsigned i = 0; i < size; i++) {
+            hwaddr a = offset + i;
+            unsigned rel = a - CH_EMAC_ALBANY_BASE;
+            unsigned regn = rel / 4;
+            unsigned lane = rel & 3;
+            uint32_t pv;
+            if (a < CH_EMAC_ALBANY_BASE || lane > 3 || regn >= 32) {
+                continue;
+            }
+            switch (regn) {
+            case 0: /* BMCR: speed 100, full duplex; reset is self-clearing */
+                pv = ch_le32(regs + CH_EMAC_ALBANY_BASE) & ~0x8000;
+                if (!pv) {
+                    pv = 0x3000;
+                }
+                break;
+            case 1: /* BMSR */
+                pv = 0x782d;
+                break;
+            case 2:
+                pv = 0x0022;
+                break;
+            case 3:
+                pv = 0x1540;
+                break;
+            case 4: /* ADVERTISE */
+                pv = ch_le32(regs + CH_EMAC_ALBANY_BASE + 16);
+                if (!pv) {
+                    pv = 0x1e1;
+                }
+                break;
+            case 5: /* LPA: peer offers all 10/100 modes */
+                pv = 0x1e1;
+                break;
+            default:
+                continue;
+            }
+            value = (value & ~(0xffULL << (8 * i))) |
+                    ((uint64_t)((pv >> (8 * lane)) & 0xff) << (8 * i));
+        }
+    }
+    return value;
+}
+
+static void ch_emac_write_adjust(uint8_t *regs, hwaddr offset,
+                                 uint64_t value, unsigned size)
+{
+    uint32_t old_cfg3 = ch_emac.cfg3;
+
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_CTL), 4)) {
+        ch_emac.ctl = ch_le32(regs + CH_EMAC32(CH_EMAC_CTL));
+    }
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_CFG), 4)) {
+        ch_emac.cfg = ch_le32(regs + CH_EMAC32(CH_EMAC_CFG));
+    }
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_TAR), 4)) {
+        ch_emac.tar = ch_le32(regs + CH_EMAC32(CH_EMAC_TAR));
+    }
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_RBQP), 4)) {
+        ch_emac.rbqp = ch_le32(regs + CH_EMAC32(CH_EMAC_RBQP)) & ~3;
+        ch_emac.rx_next = 0;
+    }
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_BUFF), 4)) {
+        ch_emac.buff = ch_le32(regs + CH_EMAC32(CH_EMAC_BUFF));
+    }
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_MAN), 4)) {
+        ch_emac.man = ch_le32(regs + CH_EMAC32(CH_EMAC_MAN));
+    }
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_TSR), 4)) {
+        ch_emac.tsr &= ~(uint32_t)value;
+        ch_emac.tsr |= CH_EMAC_TSR_IDLE_BITS;
+    }
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_RSR), 4)) {
+        ch_emac.rsr &= ~(uint32_t)value;
+    }
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_IER), 4)) {
+        ch_emac.imr &= ~(uint32_t)value;
+        ch_emac_update_irq();
+    }
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_IDR), 4)) {
+        ch_emac.imr |= (uint32_t)value;
+        ch_emac_update_irq();
+    }
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_ISR), 4)) {
+        ch_emac.isr &= ~(uint32_t)value;
+        ch_emac_update_irq();
+    }
+    if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_TCR), 4)) {
+        ch_emac.tcr = ch_le32(regs + CH_EMAC32(CH_EMAC_TCR));
+        if ((ch_emac.ctl & CH_EMAC_CTL_TE) && (ch_emac.tcr & 0x7ff)) {
+            ch_emac_tx_complete();
+        }
+    }
+
+    if (ch_overlap(offset, size, CH_EMAC16(CH_EMAC_CFG2), 8)) {
+        ch_emac.cfg2 = ch_emac_xiu16_read(regs, CH_EMAC_CFG2);
+    }
+    if (ch_overlap(offset, size, CH_EMAC16(CH_EMAC_CFG3), 8)) {
+        ch_emac.cfg3 = ch_emac_xiu16_read(regs, CH_EMAC_CFG3);
+        if ((ch_emac.cfg3 & 0x80) && !(old_cfg3 & 0x80)) {
+            if (ch_emac.rx_pending && ch_emac_rx_done_pending()) {
+                ch_emac.delay_status |= 0x8000;
+            } else {
+                ch_emac.rx_pending = false;
+            }
+        }
+        ch_emac_update_irq();
+    }
+
+    /* BMCR reset is self-clearing on the internal PHY model. */
+    if (ch_overlap(offset, size, CH_EMAC_ALBANY_BASE, 4) &&
+        (ch_le32(regs + CH_EMAC_ALBANY_BASE) & 0x8000)) {
+        uint32_t bmcr = ch_le32(regs + CH_EMAC_ALBANY_BASE) & ~0x8000;
+        ch_st32(regs + CH_EMAC_ALBANY_BASE, bmcr);
+    }
+}
+
 static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                               unsigned size)
 {
     uint8_t *regs = opaque;
 
+    if (offset >= CH_FCIE_EVENT - 0x10 && offset <= CH_FCIE_RST + 4) {
+        ch_scan_trace("fcie", offset, value, true);
+    }
     uint16_t old_event = regs[CH_FCIE_EVENT] |
                          ((uint16_t)regs[CH_FCIE_EVENT + 1] << 8);
     uint8_t old_status = regs[CH_FCIE_SD_STATUS];
@@ -727,6 +1192,7 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         }
     }
     ch_riu_state_write(opaque, offset, value, size);
+    ch_emac_write_adjust(regs, offset, value, size);
     /* GOP_INT writes: masking VS0 (bit0 set) acknowledges the emulated
      * vsync status bit so the driver's ClearIRQ sequence completes. */
     {
@@ -1104,8 +1570,19 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
 
 static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
 {
+    if (offset >= CH_FCIE_EVENT - 0x10 && offset <= CH_FCIE_RST + 4) {
+        uint8_t *r8 = opaque;
+        uint64_t v = 0;
+        for (unsigned b = 0; b < size; b++) {
+            v |= (uint64_t)r8[offset + b] << (8 * b);
+        }
+        ch_scan_trace("fcie", offset, v, false);
+    }
+
     uint8_t *regs = opaque;
     uint64_t value = ch_riu_state_read(opaque, offset, size);
+
+    value = ch_emac_read_adjust(regs, offset, size, value);
 
     /* GE command-queue status: before the first emulated GE command the
      * status register reads zero, which fails MHal_GFLIP_IsTagIDBack's
@@ -1338,6 +1815,7 @@ void ch_m7322_reset(void *opaque)
         qemu_set_irq(ch_fcie_irq, 0);
     }
     ch_mstar_reset(opaque);
+    ch_emac_reset();
     ch_display_reset();
     ch_jpeg_reset();
     ch_ge_reset();
@@ -1603,6 +2081,8 @@ static void ch_m7322_start(MachineState *ms)
     ch_gop_irq = qdev_get_gpio_in(gic, 52 - GIC_INTERNAL);
     ch_ir_irq = qdev_get_gpio_in(gic, 130 - GIC_INTERNAL);
     ch_sdio_irq = qdev_get_gpio_in(gic, CH_SDIO_GIC_INPUT);
+    ch_emac.irq = qdev_get_gpio_in(gic, 41 - GIC_INTERNAL);
+    ch_emac_init();
 
     /* The M7322 kernel still probes a legacy ARM SCU-compatible block at
      * physical 0x16004000 through its static PERI mapping (virtual

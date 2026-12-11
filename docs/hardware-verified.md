@@ -156,3 +156,22 @@ memory map — the DTB `memory` node is not authoritative on this platform.
 - eMMC capacity: 7 634 944 sectors ≈ 3.9 GiB — smaller than typical 4/8 GiB
   parts; possibly a 4 GiB eMMC with reduced reported size, or the sysfs
   size reflects a partition-aware view. Marked approximate.
+
+
+## 2026-12-11 additions — wireless, USB, UART, timers (live TV)
+
+- **Wireless combo: MediaTek MT7668 over USB** (NOT sdio): kernel modules
+  `wlan_mt7668_usb` + `btmtk_usb` on the stock TV; netdevs wlan0/ap0/p2p0.
+  `/sys/bus/sdio/devices/` is empty on the TV — nothing physical on the
+  sdio host (`mmc1`/`mstar_sdio`).
+- **USB host irqs** (`/proc/interrupts`): ehci usb1=65, usb2=39, usb3=68,
+  usb4=94. Mali GPU irq 85, eth0 irq 41, MBX_FIQ_PM2MIPS irq 134.
+- **Console UART**: `serial8250: ttyS0 at I/O 0xfd201300 (irq = 32,
+  base_baud = 7687500) is a 16550` — kernel boot line, so physical
+  0x1f201300, GIC irq 32 (emulator pin 0). ttyS1 at 0xfd220c00 irq 71,
+  ttyS2 at 0xfd220d00 irq 82, also 16550.
+- **eMMC hosts**: mmc0 = `mstar_mci` platform driver (the eMMC),
+  mmc1 = `mstar_sdio` platform driver (empty scan on the TV).
+- The `[IR_DEBUG] open /Customer/IRWhiteBalance error` retry spam also
+  runs forever on the real TV — it is harmless background noise, not an
+  emulation artifact.
