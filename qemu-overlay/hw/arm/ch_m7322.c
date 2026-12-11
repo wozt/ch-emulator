@@ -626,6 +626,65 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         regs[0x221974] = done;
         regs[0x221974 + 1] = done >> 8;
     }
+    /* Hardware I2C (MIIC) finite state machine. The kernel bit-waits for
+     * the FSM to reach the WAIT state (12) after every byte and for the
+     * interrupt-pending bit; without a bus model neither ever happens and
+     * each transfer burns 1000 msleep rounds, stalling boot for minutes
+     * (DVFS voltage-regulator writes to slave 0x80 are the hot path).
+     * Model the success path synchronously: any START/WDATA/RDATA trigger
+     * completes instantly with the byte acknowledged, STOP returns the
+     * FSM to idle. Register byte offsets within a port window follow the
+     * MStar doubled layout: CFG 0x00, CMD_START 0x04, CMD_STOP 0x05,
+     * WDATA 0x08, WDATA_GET(ack) 0x09, RDATA 0x0c, RDATA_CFG 0x0d,
+     * INT_CTL 0x10, CUR_STATE 0x14, INT_STATUS 0x15. */
+    {
+        static const hwaddr miic_base[] = {
+            0x223000, 0x223200, 0x223400, 0x223600, 0x243800, 0x243a00,
+        };
+        for (i = 0; i < 6; i++) {
+            hwaddr base = miic_base[i];
+            hwaddr rel;
+            if (offset < base || offset >= base + 0x60) {
+                continue;
+            }
+            rel = offset - base;
+            if (rel <= 0x04 && rel + size > 0x04) {
+                /* CMD_START: slave address shift-out completes, byte acked */
+                regs[base + 0x14] = 12;
+                regs[base + 0x10] |= 1;
+                regs[base + 0x15] |= 0x08; /* TXDONE */
+            }
+            if (rel <= 0x08 && rel + size > 0x08) {
+                /* WDATA: byte transmitted and acknowledged */
+                regs[base + 0x14] = 12;
+                regs[base + 0x10] |= 1;
+                regs[base + 0x15] |= 0x08;
+                regs[base + 0x09] = 0; /* ack bit: 0 = slave acked */
+            }
+            if (rel <= 0x0d && rel + size > 0x0d) {
+                /* RDATA_CFG trigger: read completes with idle-bus data */
+                regs[base + 0x0c] = 0xff;
+                regs[base + 0x14] = 12;
+                regs[base + 0x10] |= 1;
+                regs[base + 0x15] |= 0x04; /* RXDONE */
+            }
+            if (rel <= 0x05 && rel + size > 0x05) {
+                /* CMD_STOP: back to idle */
+                regs[base + 0x14] = 0;
+                regs[base + 0x10] |= 1;
+                regs[base + 0x15] |= 0x02; /* STOPDET */
+            }
+            if (rel <= 0x10 && rel + size > 0x10 && (value & 1)) {
+                /* INT_CTL: write-one-to-clear the pending flag */
+                regs[base + 0x10] &= ~1;
+            }
+            if (rel <= 0x00 && rel + size > 0x00 && (value & 1)) {
+                /* CFG reset bit: FSM back to idle, no interrupt */
+                regs[base + 0x14] = 0;
+                regs[base + 0x10] &= ~1;
+            }
+        }
+    }
     ch_jpeg_write(opaque, offset, value, size);
     ch_ge_write(opaque, offset, value, size);
     if (offset < CH_RSA_STAT + 2 && offset + size > CH_RSA_STAT) {
@@ -815,6 +874,7 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
 
 static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
 {
+    uint8_t *regs = opaque;
     uint64_t value = ch_riu_state_read(opaque, offset, size);
 
     if (ch_riu_heat_active()) {
@@ -860,6 +920,50 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
             value |= BIT(2);
         } else {
             value = (value & ~BIT(2)) | ((value & BIT(0)) << 2);
+        }
+    }
+    /* GPIO54/55 (PAD_I2S_IN_DIN1/PAD_I2S_IN_MCK) input mirror. The kernel
+     * bit-bangs the DVFS regulator I2C bus on these two pins, driving low
+     * with OEN=0 and releasing to the pull-up with OEN=1. Unlike the TGPIO
+     * packed layout these pins split OUT (0x22068c), OEN (0x220690) and IN
+     * (0x220694) into separate registers, bit0=GPIO55 bit1=GPIO54. Without
+     * the pull-up/loopback model IN reads a stuck low level and the bitbang
+     * driver waits for clock-stretching that never ends — this was the
+     * multi-minute boot stall after mstar_ir_balance_file_clean. */
+    {
+        uint8_t gout = regs[0x22068c];
+        uint8_t goen = regs[0x220690];
+        uint8_t gin = 0;
+        int b;
+        for (b = 0; b < 2; b++) {
+            if (goen & (1 << b)) {
+                gin |= 1 << b;      /* released: pull-up reads high */
+            } else if (gout & (1 << b)) {
+                gin |= 1 << b;      /* driven: loop back OUT */
+            }
+        }
+        if (offset <= 0x220694 && offset + size > 0x220694) {
+            unsigned shift = (unsigned)(0x220694 - offset) * 8;
+            if (getenv("CH_GPIO_FORCE_HIGH")) {
+                gin |= 0x3;
+            }
+            value = (value & ~(0x3ULL << shift)) |
+                    ((uint64_t)(gin & 0x3) << shift);
+        }
+        if (getenv("CH_GPIO_DEBUG") &&
+            offset <= 0x220694 && offset + size > 0x220694) {
+            static int64_t last_log;
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+            if (now - last_log > 200 * 1000 * 1000) {
+                CPUState *cs = first_cpu;
+                ARMCPU *ac = ARM_CPU(cs);
+                CPUARMState *env = &ac->env;
+                qemu_log_mask(LOG_UNIMP,
+                    "ch-gpio: in-read off=0x%x gin=%x out=%x oen=%x pc=%x lr=%x\n",
+                    (unsigned)offset, gin, gout, goen,
+                    env->regs[15], env->regs[14]);
+                last_log = now;
+            }
         }
     }
     /* Boot-mode strap at 0x1F001CE0: the TEE loader's is_str helper reads a
