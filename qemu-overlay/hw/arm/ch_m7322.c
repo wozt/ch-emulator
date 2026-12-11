@@ -871,12 +871,24 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
     if (offset == 0x1ce0 && size == 2) {
         value |= 0xf000;
     }
-    /* Chip identity at 0x1F001E00: utopia SYS_Init reads the DeviceId u16
+    /* Chip identity at 0x1F003C00: utopia SYS_Init reads the DeviceId u16
      * here and the IP authentication compares it against the customer key.
      * The U43H7L key expects 0x00e8 for the M7322; with zeroed registers
      * the check failed and msrv aborted on every boot. */
-    if (offset == 0x1e00 && size == 2) {
+    if (offset == 0x3c00 && size == 2) {
         value = (value & ~0xffffULL) | 0x00e8;
+    }
+    /* eFuse controller readback (PM bank regs 0x2052/0x205c): the driver
+     * writes the bank-select command to 0x2052 with bit13 as busy flag,
+     * polls it until clear, then reads the bank data at 0x205c/0x205e.
+     * Report instant completion, and force the bank-2 dolby control bit
+     * (bit13 of the readback) so the IP authentication takes the same
+     * key-derivation branch as the real chip. */
+    if (offset == 0x40a4 && size == 2) {
+        value &= ~0x2000ULL;
+    }
+    if (offset == 0x40b8 && size == 2) {
+        value = (value | 0x2000) & ~0x4000ULL;
     }
     /* TSP0 DMA done flag at 0x1F202BE8 (TSP_CTRL, NON_PM reg 0x15F4):
      * OP-TEE programs TSP_DMA_RADDR/RNUM then writes a start command and
