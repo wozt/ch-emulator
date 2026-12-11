@@ -493,3 +493,28 @@ Findings from a full SDL boot:
   Next: reverse which GOP register writes/reads the CSC tuning and
   ext-adjust ioctls depend on, model the missing register semantics in
   the RIU/GOP banks.
+
+## GOP ioctl failure chain reversed (2026-12-11 night)
+
+Kernel-side reversal of the failing ioctl path in utpa2k.ko:
+
+    MApi_GOP_SetGOPCscTuning (ioctl wrapper, forwards cmd 0x26)
+    -> Ioctl_GOP_SetProperty -> MDrv_GOP_CSC_Tuning (0x24a6f4)
+    -> MDrv_GFLIP_CSC_Tuning (0x23e75c) -> _MDrv_GFLIP_CSC_Calc + writes
+
+MDrv_GFLIP_CSC_Tuning only computes the CSC matrix and programs it
+through the GFLIP hardware command queue. GFLIP queue entries are
+consumed by hardware ON VSYNC - the emulator never generates GOP/XC
+vsync interrupts, so queued flips never complete, read-back
+verification fails, the ioctl returns error, and DirectFB layer init
+dies (`GetDisplayLayer() failed`). The same missing vsync is the most
+plausible root cause of the whole display-layer failure family (CSC
+tuning, SetGOPExtAdjust, layer init).
+
+NEXT IMPLEMENTATION TARGET: emulate the XC/GOP vsync interrupt -
+identify the irq number the kernel GOP/GFLIP drivers request, the
+vsync status/ack registers in the XC banks, then raise the irq at 60 Hz
+in ch-display or a new timer and implement the status bit semantics.
+Also note MDrv_GOP_TLBEnable exists in the same ioctl path: the GOP has
+a real TLB for IOVA translation of GWIN fetches, which will need the
+same attention once vsync unblocks layer init.
