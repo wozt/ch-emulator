@@ -478,3 +478,115 @@ index 422445a..51e418c 100644
          gen_sysreg_undef(s, isread, op0, op1, op2, crn, crm, rt);
          return;
      }
+diff --git a/ui/gtk.c b/ui/gtk.c
+index bf9d3dd..9641c84 100644
+--- a/ui/gtk.c
++++ b/ui/gtk.c
+@@ -31,6 +31,8 @@
+ #define LOCALEDIR "po"
+ 
+ #include "qemu/osdep.h"
++#include <fcntl.h>
++#include <unistd.h>
+ #include "qapi/error.h"
+ #include "qapi/qapi-commands-control.h"
+ #include "qapi/qapi-commands-machine.h"
+@@ -2349,6 +2351,90 @@ static GtkWidget *gd_create_menu_view(GtkDisplayState *s, DisplayOptions *opts)
+     return view_menu;
+ }
+ 
++
++/* CHiQ emulator: infrared remote control strip. Buttons drop the mstar
++ * IRKEY scancode byte into /tmp/ch-ir-inject; the emulated IR decoder
++ * in hw/arm/ch_m7322.c picks it up within one 50 ms tick. Enabled with
++ * CH_REMOTE_UI=1 in the environment. */
++typedef struct ChRemoteKey {
++    const char *label;
++    unsigned key;
++    int width;
++} ChRemoteKey;
++
++static const ChRemoteKey ch_remote_row1[] = {
++    { "POWER", 0x46, 2 }, { "MUTE", 0x5a, 1 }, { "SOURCE", 0x0c, 2 },
++    { "INFO", 0x14, 1 }, { "FAV", 0x08, 1 }, { "AUDIO", 0x44, 1 },
++    { "1", 0x49, 1 }, { "2", 0x55, 1 }, { "3", 0x59, 1 },
++    { "4", 0x4d, 1 }, { "5", 0x51, 1 }, { "6", 0x5d, 1 },
++    { "7", 0x48, 1 }, { "8", 0x54, 1 }, { "9", 0x58, 1 },
++    { "0", 0x50, 1 },
++};
++static const ChRemoteKey ch_remote_row2[] = {
++    { "VOL+", 0x16, 2 }, { "VOL-", 0x15, 2 }, { "CH+", 0x1f, 2 },
++    { "CH-", 0x19, 2 }, { "MENU", 0x07, 2 }, { "OK", 0x0f, 2 },
++    { "BACK", 0x5c, 2 }, { "EXIT", 0x1b, 2 },
++    { "<", 0x06, 1 }, { "^", 0x52, 1 }, { "v", 0x13, 1 }, { ">", 0x1a, 1 },
++};
++static const ChRemoteKey ch_remote_row3[] = {
++    { "RED", 0x47, 2 }, { "GREEN", 0x4b, 2 }, { "YELLOW", 0x57, 2 },
++    { "BLUE", 0x5b, 2 }, { "PG+", 0x03, 1 }, { "PG-", 0x05, 1 },
++    { "TTX", 0x0a, 1 }, { "CC", 0x09, 1 }, { "MTS", 0x41, 1 },
++    { "CLOCK", 0x5f, 2 },
++};
++
++static void ch_remote_inject(GtkButton *button, gpointer data)
++{
++    unsigned key = GPOINTER_TO_UINT(data) & 0xff;
++    char buf[8];
++    int len, fd;
++    (void)button;
++
++    len = snprintf(buf, sizeof(buf), "%02x", key);
++    fd = open("/tmp/ch-ir-inject", O_WRONLY | O_CREAT | O_TRUNC, 0644);
++    if (fd >= 0) {
++        if (write(fd, buf, len) != len) {
++            /* best effort */
++        }
++        close(fd);
++    }
++}
++
++static void ch_remote_add_row(GtkWidget *grid, const ChRemoteKey *keys,
++                              int nkeys, int row)
++{
++    int col = 0;
++    int i;
++
++    for (i = 0; i < nkeys; i++) {
++        GtkWidget *b = gtk_button_new_with_label(keys[i].label);
++        g_signal_connect(b, "clicked", G_CALLBACK(ch_remote_inject),
++                         GUINT_TO_POINTER(keys[i].key));
++        gtk_grid_attach(GTK_GRID(grid), b, col, row, keys[i].width, 1);
++        col += keys[i].width;
++    }
++}
++
++static void ch_remote_attach(GtkWidget *vbox)
++{
++    GtkWidget *frame, *grid;
++
++    if (!getenv("CH_REMOTE_UI")) {
++        return;
++    }
++    frame = gtk_frame_new("IR Remote");
++    grid = gtk_grid_new();
++    gtk_grid_set_column_spacing(GTK_GRID(grid), 4);
++    gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
++    gtk_container_set_border_width(GTK_CONTAINER(grid), 4);
++    ch_remote_add_row(grid, ch_remote_row1, G_N_ELEMENTS(ch_remote_row1), 0);
++    ch_remote_add_row(grid, ch_remote_row2, G_N_ELEMENTS(ch_remote_row2), 1);
++    ch_remote_add_row(grid, ch_remote_row3, G_N_ELEMENTS(ch_remote_row3), 2);
++    gtk_container_add(GTK_CONTAINER(frame), grid);
++    gtk_box_pack_start(GTK_BOX(vbox), frame, FALSE, FALSE, 0);
++    gtk_widget_show_all(frame);
++}
++
+ static void gd_create_menus(GtkDisplayState *s, DisplayOptions *opts)
+ {
+     GtkSettings *settings;
+@@ -2445,6 +2531,7 @@ static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
+ 
+     gtk_box_pack_start(GTK_BOX(s->vbox), s->menu_bar, FALSE, TRUE, 0);
+     gtk_box_pack_start(GTK_BOX(s->vbox), s->notebook, TRUE, TRUE, 0);
++    ch_remote_attach(s->vbox);
+ 
+     gtk_container_add(GTK_CONTAINER(s->window), s->vbox);
+ 

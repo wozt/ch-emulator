@@ -58,6 +58,7 @@ UART_LOG=${UART_LOG:-}
 SERIAL=${SERIAL:-}
 TRACE_LOG=${TRACE_LOG:-$ROOT/logs/sboot-trace.log}
 DISPLAY_BACKEND=${DISPLAY_BACKEND:-none}
+export CH_REMOTE_UI=1
 MONITOR_SOCK=${MONITOR_SOCK:-/tmp/ch-emulator-monitor.sock}
 MONITOR=${MONITOR-unix:$MONITOR_SOCK,server,nowait}
 
