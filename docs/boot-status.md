@@ -551,3 +551,23 @@ behaviour, not an emulator defect.
 Remaining for visual validation: boot with DISPLAY_BACKEND=sdl and
 check whether the GWINs stay enabled past the bootlogo phase and the
 scanout shows the real UI.
+
+## IR remote control emulation (2026-12-11)
+
+The mstar fulldecode IR decoder interface is emulated in the PM register
+block (RIU window bytes 0x7b00-0x7bff, u32-spread):
+
+- injected key byte appears in REG_IR_CKDIV_NUM_KEY_DATA bits [15:8]
+  (byte 0x7b51), matching what the kernel driver reads
+- IR_FIFO_EMPTY (bit 9 of the u32 at 0x7b58) is generated from the
+  software fifo state; the driver pops the fifo through
+  REG_IR_FIFO_RD_PULSE (0x7b60) writes
+- injection raises FIQEXPL_IR_IN (hwirq 34, linux irq 66) as a pulse
+
+Host-side injection: write one hex byte to /tmp/ch-ir-inject; the 50 ms
+kick timer picks it up, writes the key byte and pulses the FIQ.
+
+GTK remote control: tools/ch_remote.py - wide-strip button grid
+(power/numbers/volume/channel/navigation/colors) designed to sit below
+the emulator window. Scancodes use the mstar IRKEY table; if the CHiQ
+remote uses different scancodes they can be remapped in KEYS.

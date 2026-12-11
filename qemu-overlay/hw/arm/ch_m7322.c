@@ -91,6 +91,24 @@ static QEMUTimer *ch_m7322_kick_timer;
 static qemu_irq ch_fcie_irq;
 static qemu_irq ch_sdio_irq;
 static qemu_irq ch_gop_irq;
+static qemu_irq ch_ir_irq;
+
+/* IR receiver model (mstar fulldecode hardware decoder interface, PM
+ * register block at RIU byte offsets 0x7b00-0x7bff, u32-spread). A
+ * decoded remote key appears in REG_IR_CKDIV_NUM_KEY_DATA bits [15:8]
+ * (byte 0x7b51) with the FIFO-nonempty status, and raises FIQEXPL_IR_IN
+ * (hwirq 34, linux irq 66 in the 1:1 SPI mapping). Keys are injected
+ * from the host by dropping one hex byte into /tmp/ch-ir-inject; the
+ * kick timer picks it up (<= 50 ms latency). The driver pops the fifo
+ * through REG_IR_FIFO_RD_PULSE writes, which marks it empty again. */
+static bool ch_ir_pending;
+#define CH_IR_KEY_DATA_BYTE  0x7b51   /* key byte: bits [15:8] of reg 0x14 */
+#define CH_IR_STATUS_LO      0x7b58   /* REG_IR_SHOT_CNT_H_FIFO_STATUS */
+#define CH_IR_STATUS_HI      0x7b5b
+#define CH_IR_RD_PULSE_LO    0x7b60   /* REG_IR_FIFO_RD_PULSE */
+#define CH_IR_RD_PULSE_HI    0x7b63
+#define CH_IR_FIFO_EMPTY_BIT 9        /* 0x0200 within the u32 */
+#define CH_IR_INJECT_PATH    "/tmp/ch-ir-inject"
 
 /* GOP vsync interrupt model. The MStar GFLIP driver consumes queued flip
  * commands inside the GOP vsync irq handler; with no display timing
@@ -562,6 +580,32 @@ static void ch_riu_heat_dump(void)
     memset(ch_riu_write_heat, 0, sizeof(ch_riu_write_heat));
 }
 
+static void ch_ir_poll_inject(uint8_t *regs)
+{
+    FILE *f = fopen(CH_IR_INJECT_PATH, "r");
+    unsigned key;
+
+    if (!f) {
+        return;
+    }
+    if (fscanf(f, "%x", &key) == 1) {
+        if (ch_ir_pending) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-ir: dropping key 0x%x, fifo busy\n", key);
+        } else {
+            regs[CH_IR_KEY_DATA_BYTE] = key & 0xff;
+            ch_ir_pending = true;
+            qemu_log_mask(LOG_UNIMP, "ch-ir: injected key 0x%02x\n",
+                          key & 0xff);
+            if (ch_ir_irq) {
+                qemu_irq_pulse(ch_ir_irq);
+            }
+        }
+    }
+    fclose(f);
+    unlink(CH_IR_INJECT_PATH);
+}
+
 static void ch_m7322_kick_cb(void *opaque)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_HOST);
@@ -570,6 +614,7 @@ static void ch_m7322_kick_cb(void *opaque)
     ch_auth_patch_poll();
     ch_audio_shm_poll();
     ch_gop_vsync_tick(ch_riu_regs);
+    ch_ir_poll_inject(ch_riu_regs);
     if (now >= ch_riu_heat_next_dump) {
         ch_riu_heat_dump();
         ch_riu_heat_next_dump = now + 5LL * 1000 * 1000 * 1000;
@@ -645,6 +690,11 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         qemu_log_mask(LOG_UNIMP, "ch-str: write offset=0x%" HWADDR_PRIx
                       " size=%u value=0x%llx\n", offset, size,
                       (unsigned long long)value);
+    }
+    /* IR fifo read pulse: popping the fifo empties the one-entry
+     * software fifo. */
+    if (offset < CH_IR_RD_PULSE_HI + 1 && offset + size > CH_IR_RD_PULSE_LO) {
+        ch_ir_pending = false;
     }
     ch_riu_state_write(opaque, offset, value, size);
     /* GOP_INT writes: masking VS0 (bit0 set) acknowledges the emulated
@@ -1026,6 +1076,18 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
 {
     uint8_t *regs = opaque;
     uint64_t value = ch_riu_state_read(opaque, offset, size);
+
+    /* IR fifo status: bit 9 (IR_FIFO_EMPTY) of the u32 at 0x7b58 is
+     * generated from the software fifo state so driver init writes can
+     * never strand a phantom key in it. */
+    if (offset < CH_IR_STATUS_HI + 1 && offset + size > CH_IR_STATUS_LO) {
+        int bitpos = CH_IR_FIFO_EMPTY_BIT - 8 * (int)(CH_IR_STATUS_LO - (int)offset);
+        if (!ch_ir_pending && bitpos >= 0 && bitpos < size * 8) {
+            value |= 1ULL << bitpos;
+        } else if (ch_ir_pending && bitpos >= 0 && bitpos < size * 8) {
+            value &= ~(1ULL << bitpos);
+        }
+    }
 
     if (ch_riu_heat_active()) {
         ch_riu_heat_count(ch_riu_read_heat, offset);
@@ -1456,6 +1518,7 @@ static void ch_m7322_start(MachineState *ms)
     sysbus_mmio_map(bus, 1, 0x16002000ULL);
     ch_fcie_irq = qdev_get_gpio_in(gic, CH_FCIE_GIC_INPUT);
     ch_gop_irq = qdev_get_gpio_in(gic, 52 - GIC_INTERNAL);
+    ch_ir_irq = qdev_get_gpio_in(gic, 66 - GIC_INTERNAL);
     ch_sdio_irq = qdev_get_gpio_in(gic, CH_SDIO_GIC_INPUT);
 
     /* The M7322 kernel still probes a legacy ARM SCU-compatible block at
