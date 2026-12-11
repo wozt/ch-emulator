@@ -701,10 +701,29 @@ locally under `build/libslirp-install` (not committed), QEMU was reconfigured
 with `--enable-slirp` and an rpath to that local library, and rebuilt
 successfully.
 
-Validation is in progress. A boot was started with the netdev attached
-(`ch-emac: attached to netdev ch-net0`) and slirp listens on host port 2222,
-but the guest had not reached the ethernet probe/userspace yet. The same boot
-currently shows repeated rcu_preempt stalls after RTC init; it is not yet
-known whether this is unrelated host contention/known boot behaviour or a
-regression. Do not treat SSH hostfwd acceptance alone as guest SSH success:
-slirp accepts the host connection before the guest endpoint exists.
+Validation notes (2026-12-12 early):
+
+- The repeated rcu_preempt dumps after RTC init are not an EMAC interrupt
+  storm. PC sampling mostly shows idle CPUs, IPI handling, DVFS measurement,
+  and the known GFLIP/vsync polling loop. They remain noisy but benign.
+- XIU32 register decoding was rechecked: logical Cadence offset N is backed
+  at RIU byte `0x3a4200 + N*2`. Thus a monitor dump showing `0x803` at byte
+  0x3a4208 is CFG=0x803 (100/full plus the driver base value), and `0x1ff8`
+  at byte 0x3a4228 is the expected all-idle TSR state. The kernel driver
+  therefore reaches probe/register initialization successfully.
+- Before userspace opens the interface there is naturally no TX/RX activity;
+  the only trace lines are CFG3 writes and ISR/delay-status reads. Network
+  validation remains blocked behind the long pre-userspace stall and the
+  audio userspace failure, not behind an observed EMAC probe failure.
+- Do not treat SSH hostfwd acceptance alone as guest SSH success: slirp
+  accepts the host connection before the guest endpoint exists.
+
+Audio-patch reliability bug found during this validation: the runtime scan
+patched only the first `movw r2, #0xdf95`/`cmp r3, r2` match in RAM. That
+first match can be the rootfs `utpa2k.ko` bytes sitting in page cache, while
+the relocated executable module text is a later copy; the kernel then still
+panics in `HAL_AUDIO_CheckVersionInfo`. The scanner now patches every match
+found in a complete RAM pass and keeps scanning until at least one utpa2k
+copy has appeared (the module is loaded late in userspace). Rebuilt but not
+yet validated to SSH because the test boot was still inside the known
+pre-userspace stall when stopped.

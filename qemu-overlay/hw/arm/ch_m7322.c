@@ -439,6 +439,7 @@ static void ch_audio_shm_poll(void)
         static const uint8_t sig[4] = { 0x95, 0x2f, 0x0d, 0xe3 };
         static const uint8_t cmp[4] = { 0x02, 0x00, 0x53, 0xe1 };
         static uint64_t scan_pos;
+        static int patched_in_pass;
         uint64_t end = ch_miu0_host_size - 0x20;
         uint64_t chunk_end = scan_pos + 0x4000000;
         uint64_t off;
@@ -446,20 +447,32 @@ static void ch_audio_shm_poll(void)
         if (chunk_end > end) {
             chunk_end = end;
         }
+        /* Patch every match, not just the first one: the rootfs copy of
+         * utpa2k.ko often sits in page cache before the relocated module
+         * text, and patching only that first copy leaves the executing
+         * function untouched (the panic still fires). */
         for (off = scan_pos; off < chunk_end; off += 4) {
             uint8_t *p = ch_miu0_host + off;
             if (!memcmp(p, sig, 4) && !memcmp(p + 0x14, cmp, 4)) {
                 p[0x14 + 2] = 0x52;
-                audio_patch_done = 1;
+                patched_in_pass++;
                 qemu_log_mask(LOG_UNIMP,
                               "ch-audio: CheckVersionInfo patched at 0x%llx"
                               " (DSP version panic bypassed)\n",
                               (unsigned long long)(0x20000000ULL + off));
-                break;
             }
         }
         scan_pos = off;
         if (scan_pos >= end) {
+            /* Keep scanning while no utpa2k copy has ever been seen (the
+             * module is loaded late in userspace). Once a pass has patched
+             * at least one copy, completing that pass is enough: every copy
+             * present in RAM has been rewritten, and rewritten copies no
+             * longer match the cmp r3 pattern if the scan repeats. */
+            if (patched_in_pass) {
+                audio_patch_done = 1;
+            }
+            patched_in_pass = 0;
             scan_pos = 0;
         }
     }
@@ -769,6 +782,11 @@ static uint32_t ch_emac_xiu16_read(uint8_t *regs, uint32_t logical)
            ((ch_le32(regs + p + 4) & 0xffff) << 16);
 }
 
+static bool ch_emac_trace_enabled(void)
+{
+    return getenv("CH_EMAC_TRACE") != NULL;
+}
+
 static void ch_emac_update_irq(void)
 {
     bool active;
@@ -778,12 +796,6 @@ static void ch_emac_update_irq(void)
     }
     active = !!(ch_emac.isr & ~ch_emac.imr & CH_EMAC_INT_MASK);
     if ((ch_emac.cfg3 & 0x80) && (ch_emac.delay_status & 0x8000)) {
-        active = true;
-    }
-    if (ch_emac.cfg3 & 0x1) {
-        active = false;
-    }
-    if (ch_emac.cfg3 & 0x2) {
         active = true;
     }
     qemu_set_irq(ch_emac.irq, active);
@@ -824,6 +836,17 @@ static void ch_emac_tx_complete(void)
     }
     ch_emac.tsr |= CH_EMAC_TSR_COMP | CH_EMAC_TSR_IDLE_BITS;
     ch_emac.isr |= CH_EMAC_INT_TCOM;
+    if (ch_emac_trace_enabled()) {
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-emac: tx tar=0x%x len=%u dst=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                      ch_emac.tar, len,
+                      len > 0 ? ch_miu0_host[ch_emac.tar] : 0,
+                      len > 1 ? ch_miu0_host[ch_emac.tar + 1] : 0,
+                      len > 2 ? ch_miu0_host[ch_emac.tar + 2] : 0,
+                      len > 3 ? ch_miu0_host[ch_emac.tar + 3] : 0,
+                      len > 4 ? ch_miu0_host[ch_emac.tar + 4] : 0,
+                      len > 5 ? ch_miu0_host[ch_emac.tar + 5] : 0);
+    }
     ch_emac_update_irq();
 }
 
@@ -875,6 +898,13 @@ static ssize_t ch_emac_receive(NetClientState *nc, const uint8_t *buf,
         ch_emac.isr |= CH_EMAC_INT_RCOM;
         if (ch_emac.cfg3 & 0x80) {
             ch_emac.delay_status |= 0x8000;
+        }
+        if (ch_emac_trace_enabled()) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-emac: rx idx=%u buf=0x%x len=%u dst=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                          idx, buf_miu, (unsigned)wire_len,
+                          frame[0], frame[1], frame[2],
+                          frame[3], frame[4], frame[5]);
         }
         ch_emac_update_irq();
         return size;
@@ -976,6 +1006,11 @@ static uint64_t ch_emac_read_adjust(uint8_t *regs, hwaddr offset,
     if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_ISR), 4)) {
         uint32_t isr = ch_emac.isr;
         ch_emac_overlay_u32(offset, size, CH_EMAC32(CH_EMAC_ISR), isr, &value);
+        if (ch_emac_trace_enabled()) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-emac: isr read 0x%x imr=0x%x delay=0x%x\n",
+                          isr, ch_emac.imr, ch_emac.delay_status);
+        }
         /* The Cadence-style interrupt status register is read-clear. */
         ch_emac.isr = 0;
         ch_emac_update_irq();
@@ -992,6 +1027,12 @@ static uint64_t ch_emac_read_adjust(uint8_t *regs, hwaddr offset,
         uint32_t ds = ch_emac.delay_status;
         ch_emac_overlay_u32(offset, size,
                             CH_EMAC16(CH_EMAC_RX_DELAY_STATUS), ds, &value);
+        if (ch_emac_trace_enabled()) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-emac: delay-status read 0x%x isr=0x%x imr=0x%x off=0x%x size=%u\n",
+                          ds, ch_emac.isr, ch_emac.imr,
+                          (unsigned)offset, size);
+        }
         ch_emac.delay_status &= ~0x8000;
         ch_emac_update_irq();
     }
@@ -1089,6 +1130,11 @@ static void ch_emac_write_adjust(uint8_t *regs, hwaddr offset,
     }
     if (ch_overlap(offset, size, CH_EMAC32(CH_EMAC_TCR), 4)) {
         ch_emac.tcr = ch_le32(regs + CH_EMAC32(CH_EMAC_TCR));
+        if (ch_emac_trace_enabled()) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-emac: tcr write val=0x%x ctl=0x%x tar=0x%x\n",
+                          (unsigned)value, ch_emac.ctl, ch_emac.tar);
+        }
         if ((ch_emac.ctl & CH_EMAC_CTL_TE) && (ch_emac.tcr & 0x7ff)) {
             ch_emac_tx_complete();
         }
@@ -1099,6 +1145,12 @@ static void ch_emac_write_adjust(uint8_t *regs, hwaddr offset,
     }
     if (ch_overlap(offset, size, CH_EMAC16(CH_EMAC_CFG3), 8)) {
         ch_emac.cfg3 = ch_emac_xiu16_read(regs, CH_EMAC_CFG3);
+        if (getenv("CH_EMAC_TRACE") && ch_emac.cfg3 != old_cfg3) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-emac: cfg3 0x%x -> 0x%x (write off=0x%x val=0x%x)\n",
+                          old_cfg3, ch_emac.cfg3, (unsigned)offset,
+                          (unsigned)value);
+        }
         if ((ch_emac.cfg3 & 0x80) && !(old_cfg3 & 0x80)) {
             if (ch_emac.rx_pending && ch_emac_rx_done_pending()) {
                 ch_emac.delay_status |= 0x8000;
