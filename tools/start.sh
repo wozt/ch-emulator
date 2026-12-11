@@ -23,6 +23,8 @@
 #                   (default: 1 when UART_LOG is used; 0 keeps raw output)
 #   UART_COLOR      auto/1/0 colors terminal output in timestamp mode
 #   SERIAL          full -serial spec       (overrides UART_LOG/stdin)
+#   MONITOR         QEMU monitor spec       (default: unix socket; empty = none)
+#   MONITOR_SOCK    monitor socket path     (default: /tmp/ch-emulator-monitor.sock)
 #   TRACE_LOG       QEMU -D log file        (default: logs/sboot-trace.log)
 #   CH_TRACE_REGS   set to any value        (default: unset = concise logs.
 #                   Per-access MMIO register dumps - ch-riu/ch-riu-state/
@@ -56,10 +58,13 @@ UART_LOG=${UART_LOG:-}
 SERIAL=${SERIAL:-}
 TRACE_LOG=${TRACE_LOG:-$ROOT/logs/sboot-trace.log}
 DISPLAY_BACKEND=${DISPLAY_BACKEND:-none}
+MONITOR_SOCK=${MONITOR_SOCK:-/tmp/ch-emulator-monitor.sock}
+MONITOR=${MONITOR-unix:$MONITOR_SOCK,server,nowait}
 
 mkdir -p "$(dirname "$TRACE_LOG")"
 uart_logger_pid=
 uart_sock=
+monitor_sock_cleanup=
 UART_TIMESTAMP=${UART_TIMESTAMP:-1}
 if [ -z "$SERIAL" ]; then
     if [ -n "$UART_LOG" ]; then
@@ -86,6 +91,9 @@ cleanup_uart_logger()
     if [ -n "$uart_sock" ]; then
         rm -f "$uart_sock"
     fi
+    if [ -n "$monitor_sock_cleanup" ]; then
+        rm -f "$monitor_sock_cleanup"
+    fi
 }
 trap cleanup_uart_logger EXIT INT TERM
 
@@ -102,8 +110,20 @@ export CH_EMMC_IMAGE=$EMMC_IMAGE
 export CH_EMMC_BOOT0=$EMMC_BOOT0
 export CH_EMMC_BOOT1=$EMMC_BOOT1
 
+if [ -n "$MONITOR" ]; then
+    case "$MONITOR" in
+        unix:*)
+            rm -f "$MONITOR_SOCK"
+            monitor_sock_cleanup=$MONITOR_SOCK
+            ;;
+    esac
+    monitor_args="-monitor $MONITOR"
+else
+    monitor_args="-monitor none"
+fi
+
 args="-M ch-emulator-m7322 -accel tcg -m $QEMU_MEM -smp $SMP \
-    -display $DISPLAY_BACKEND -monitor none \
+    -display $DISPLAY_BACKEND $monitor_args \
     -serial $SERIAL -nic none -no-reboot \
     -d unimp,guest_errors -D $TRACE_LOG \
     -device loader,file=$SBOOT_BIN,addr=0x1fc00000,force-raw=on"

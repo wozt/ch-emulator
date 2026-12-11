@@ -111,6 +111,8 @@ static inline bool ch_sample_read(ChReadSample *slots, hwaddr offset,
 /* Cross-module state. */
 extern uint8_t *ch_riu_regs;
 extern uint64_t ch_miu0_size;
+
+#define CH_GE0_BASE 0x205000
 extern bool ch_sha_stream;
 extern bool ch_sha_ready;
 extern bool ch_aes_filein;

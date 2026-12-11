@@ -9,6 +9,7 @@ import re
 import socket
 import sys
 import time
+import selectors
 from datetime import datetime
 
 
@@ -49,6 +50,25 @@ def main():
 
     out = sys.stdout if out_path == "-" else open(out_path, "w", encoding="utf-8", errors="replace")
     pending = b""
+
+    # Optional input-mux socket: bytes written by any client are forwarded
+    # to QEMU. QEMU accepts only one serial client, so input cannot simply
+    # bypass this relay when timestamp logging is enabled.
+    input_path = os.environ.get("UART_INPUT_SOCK", "/tmp/ch-emulator-uart-input.sock")
+    input_server = None
+    input_clients = set()
+    selector = selectors.DefaultSelector()
+    selector.register(sock, selectors.EVENT_READ, "serial")
+    if input_path:
+        try:
+            os.unlink(input_path)
+        except FileNotFoundError:
+            pass
+        input_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        input_server.bind(input_path)
+        input_server.listen(4)
+        input_server.setblocking(False)
+        selector.register(input_server, selectors.EVENT_READ, "listen")
     error_re = re.compile(r"error|fail|panic|oops|timeout|bug", re.I)
     warn_re = re.compile(r"warn", re.I)
 
@@ -75,16 +95,47 @@ def main():
 
     try:
         while True:
-            data = sock.recv(4096)
-            if not data:
-                if pending:
-                    emit(pending)
-                break
-            pending += data
-            while b"\n" in pending:
-                line, pending = pending.split(b"\n", 1)
-                emit(line)
+            for key, _ in selector.select():
+                if key.data == "serial":
+                    data = sock.recv(4096)
+                    if not data:
+                        if pending:
+                            emit(pending)
+                        return 0
+                    pending += data
+                    while b"\n" in pending:
+                        line, pending = pending.split(b"\n", 1)
+                        emit(line)
+                elif key.data == "listen":
+                    client, _ = input_server.accept()
+                    client.setblocking(False)
+                    input_clients.add(client)
+                    selector.register(client, selectors.EVENT_READ, "input")
+                else:
+                    client = key.fileobj
+                    try:
+                        data = client.recv(4096)
+                    except OSError:
+                        data = b""
+                    if data:
+                        try:
+                            sock.sendall(data)
+                        except OSError:
+                            return 0
+                    else:
+                        selector.unregister(client)
+                        input_clients.discard(client)
+                        client.close()
     finally:
+        for client in list(input_clients):
+            client.close()
+        if input_server is not None:
+            input_server.close()
+            if input_path:
+                try:
+                    os.unlink(input_path)
+                except FileNotFoundError:
+                    pass
         try:
             sock.close()
         finally:

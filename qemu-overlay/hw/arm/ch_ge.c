@@ -10,8 +10,6 @@
  */
 #include "ch_emulator.h"
 
-#define CH_GE0_BASE 0x205000
-#define CH_GE1_BASE 0x220e00
 #define CH_GE_REG(x) ((x) * 4)
 
 #define GE_EN              CH_GE_REG(0x00)
@@ -64,8 +62,30 @@ static uint32_t ge_addr32(const uint8_t *regs, uint32_t base, uint32_t low)
     return (uint32_t)((miu1 ? MIU1_BUS_BASE : MIU0_BUS_BASE) + a);
 }
 
+#define GE_KERNEL_PROTECT_START (MIU0_BUS_BASE + 0x200000ULL)
+#define GE_KERNEL_PROTECT_END   (MIU0_BUS_BASE + 0xc00000ULL)
+
 static bool ge_rw(hwaddr addr, void *buf, hwaddr len, bool write)
 {
+    /* The stock uncompressed kernel is loaded at MIU0+2MiB and occupies
+     * roughly the next 9MiB. On real hardware a DMA client must never be
+     * able to overwrite that image; the firmware memory allocator places
+     * graphics surfaces in reserved holes outside the kernel text. The
+     * userspace boot path can otherwise program a full-screen clear at MIU
+     * offset zero whose pitch makes it overlap and destroy the kernel.
+     * Treat writes intersecting the kernel-image window as blocked by the
+     * MIU firewall. Reads are left untouched. */
+    if (write && len) {
+        hwaddr end = addr + len - 1;
+        if (end >= addr && addr < GE_KERNEL_PROTECT_END &&
+            end >= GE_KERNEL_PROTECT_START) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-ge0: blocked kernel-overlap write addr=0x%llx len=0x%llx\n",
+                          (unsigned long long)addr,
+                          (unsigned long long)len);
+            return true;
+        }
+    }
     return len == 0 || address_space_rw(&address_space_memory, addr,
                                         MEMTXATTRS_UNSPECIFIED, buf, len,
                                         write) == MEMTX_OK;
@@ -175,6 +195,8 @@ static void ge_store_argb(uint8_t *dst, uint32_t pitch, unsigned fmt,
     }
 }
 
+static bool ge_rw_iova(hwaddr addr, void *buf, hwaddr len, bool write);
+
 static void ge_bitblt(uint8_t *regs, uint32_t base)
 {
     uint32_t srca = ge_addr32(regs, base, GE_SRC_BASE_L);
@@ -219,7 +241,7 @@ static void ge_bitblt(uint8_t *regs, uint32_t base)
     }
     src = g_malloc(slen);
     dst = g_malloc(dlen);
-    if (ge_rw(srca, src, slen, false) && ge_rw(dsta, dst, dlen, false)) {
+    if (ge_rw_iova(srca, src, slen, false) && ge_rw_iova(dsta, dst, dlen, false)) {
         for (int y = 0; y < dh; y++) {
             int sy = sy0 + (int)(((int64_t)y * sh) / dh);
             for (int x = 0; x < dw; x++) {
@@ -228,12 +250,13 @@ static void ge_bitblt(uint8_t *regs, uint32_t base)
                 ge_store_argb(dst, dpit, dfmt, dx + x, dy + y, p);
             }
         }
-        if (!ge_rw(dsta, dst, dlen, true)) {
+        if (!ge_rw_iova(dsta, dst, dlen, true)) {
             qemu_log_mask(LOG_GUEST_ERROR, "ch-ge: bitblt dst write failed\n");
         }
         qemu_log_mask(LOG_UNIMP,
-                      "ch-ge: bitblt src=0x%x dst=0x%x %dx%d->%dx%d fmt %x>%x\n",
-                      srca, dsta, sw, sh, dw, dh, sfmt, dfmt);
+                      "ch-ge%u: bitblt src=0x%x dst=0x%x sp=%u dp=%u %dx%d->%dx%d fmt %x>%x\n",
+                      0,
+                      srca, dsta, spit, dpit, sw, sh, dw, dh, sfmt, dfmt);
     } else {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "ch-ge: bitblt memory failed src=0x%x dst=0x%x\n",
@@ -264,15 +287,15 @@ static void ge_rectfill(uint8_t *regs, uint32_t base)
     }
     len = (size_t)(dy + dh) * dpit;
     dst = g_malloc(len);
-    if (ge_rw(dsta, dst, len, false)) {
+    if (ge_rw_iova(dsta, dst, len, false)) {
         for (int y = 0; y < dh; y++) {
             for (int x = 0; x < dw; x++) {
                 ge_store_argb(dst, dpit, dfmt, dx + x, dy + y, color);
             }
         }
-        ge_rw(dsta, dst, len, true);
-        qemu_log_mask(LOG_UNIMP, "ch-ge: rect dst=0x%x %dx%d color=0x%x\n",
-                      dsta, dw, dh, color);
+        ge_rw_iova(dsta, dst, len, true);
+        qemu_log_mask(LOG_UNIMP, "ch-ge%u: rect dst=0x%x pitch=%u %dx%d color=0x%x\n",
+                      0, dsta, dpit, dw, dh, color);
     }
     g_free(dst);
 }
@@ -293,7 +316,7 @@ static void ge_execute(uint8_t *regs, uint32_t base)
 void ch_ge_write(uint8_t *regs, hwaddr offset, uint64_t value,
                  unsigned size)
 {
-    static const uint32_t bases[] = { CH_GE0_BASE, CH_GE1_BASE };
+    static const uint32_t bases[] = { CH_GE0_BASE };
 
     for (size_t b = 0; b < ARRAY_SIZE(bases); b++) {
         uint32_t base = bases[b];
@@ -308,4 +331,199 @@ void ch_ge_write(uint8_t *regs, hwaddr offset, uint64_t value,
 
 void ch_ge_reset(void)
 {
+}
+
+void ch_mma_note_map(uint32_t pa_list_phys, uint32_t pa_list_len,
+                     uint32_t va_out_phys);
+void ch_mma_note_unmap(uint64_t iova);
+
+/* ------------------------------------------------------------------------
+ * MMA/IOVA translation.
+ *
+ * On real hardware the userspace graphics stack programs GE (and GOP) with
+ * the low 32 bits of IOVAs allocated in the 0x2_00000000 window; a per-page
+ * IOMMU in front of the MIU translates them to the scattered backing pages.
+ * The page tables are maintained by the OP-TEE MMA trusted application and
+ * their format is not public, so this model learns the mappings from the
+ * OP-TEE shared-memory traffic instead: the kernel MMA driver hands the TA
+ * a physical page list plus an output cell for the assigned IOVA. The SMC
+ * hook records those buffers; the first DMA access to an unmapped IOVA
+ * page resolves the record lazily (by then the TA has written the IOVA).
+ * ------------------------------------------------------------------------ */
+
+#define CH_MMA_MAX_RECS 64
+#define CH_MMA_MAP_SIZE 16384 /* power-of-two open-addressing table */
+#define CH_MMA_IOVA_BASE 0x200000000ULL
+
+typedef struct ChMmaRec {
+    uint32_t pa_list_phys;
+    uint32_t pa_list_len;
+    uint32_t va_out_phys;
+    bool used;
+    bool resolved;
+} ChMmaRec;
+
+static ChMmaRec ch_mma_recs[CH_MMA_MAX_RECS];
+static uint32_t ch_mma_map_key[CH_MMA_MAP_SIZE]; /* iova page index +1, 0=empty */
+static uint64_t ch_mma_map_val[CH_MMA_MAP_SIZE]; /* bus phys page base */
+
+static uint64_t ch_mem_rd64(uint32_t phys)
+{
+    uint64_t v = 0;
+    address_space_rw(&address_space_memory, phys, MEMTXATTRS_UNSPECIFIED,
+                     &v, sizeof(v), false);
+    return v;
+}
+
+void ch_mma_note_map(uint32_t pa_list_phys, uint32_t pa_list_len,
+                     uint32_t va_out_phys)
+{
+    int i;
+    for (i = 0; i < CH_MMA_MAX_RECS; i++) {
+        if (!ch_mma_recs[i].used) {
+            ch_mma_recs[i] = (ChMmaRec){
+                .pa_list_phys = pa_list_phys,
+                .pa_list_len = pa_list_len,
+                .va_out_phys = va_out_phys,
+                .used = true,
+            };
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-mma: rec%d map pa_list=0x%x len=0x%x va_out=0x%x\n",
+                          i, pa_list_phys, pa_list_len, va_out_phys);
+            return;
+        }
+    }
+}
+
+void ch_mma_note_unmap(uint64_t iova)
+{
+    /* Simple correct-enough invalidation: drop every learned page inside
+     * the unmapped IOVA's recorded range. Ranges are not tracked here, so
+     * clear all mappings whose IOVA page lies within 16MiB after the base;
+     * re-learning happens lazily on the next access. */
+    uint32_t base = (uint32_t)(iova & 0xffffffff) >> 12;
+    int i;
+    for (i = 0; i < CH_MMA_MAP_SIZE; i++) {
+        uint32_t k = ch_mma_map_key[i];
+        if (k && (k - 1) >= base && (k - 1) < base + 4096) {
+            ch_mma_map_key[i] = 0;
+        }
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-mma: unmap iova=0x%llx\n",
+                  (unsigned long long)iova);
+}
+
+static void ch_mma_insert(uint32_t iova_page, uint64_t phys)
+{
+    uint32_t h = (iova_page * 2654435761u) >> 18;
+    int i;
+    for (i = 0; i < 64; i++) {
+        uint32_t slot = (h + i) & (CH_MMA_MAP_SIZE - 1);
+        if (!ch_mma_map_key[slot] || ch_mma_map_key[slot] == iova_page + 1) {
+            ch_mma_map_key[slot] = iova_page + 1;
+            ch_mma_map_val[slot] = phys;
+            return;
+        }
+    }
+}
+
+static int ch_mma_lookup(uint32_t iova_page, uint64_t *phys)
+{
+    uint32_t h = (iova_page * 2654435761u) >> 18;
+    int i;
+    for (i = 0; i < 64; i++) {
+        uint32_t slot = (h + i) & (CH_MMA_MAP_SIZE - 1);
+        if (!ch_mma_map_key[slot]) {
+            return 0;
+        }
+        if (ch_mma_map_key[slot] == iova_page + 1) {
+            *phys = ch_mma_map_val[slot];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void ch_mma_learn(void)
+{
+    int r;
+    for (r = 0; r < CH_MMA_MAX_RECS; r++) {
+        ChMmaRec *rec = &ch_mma_recs[r];
+        uint64_t iova, pa;
+        uint32_t low, off, total;
+        if (!rec->used || rec->resolved) {
+            continue;
+        }
+        iova = ch_mem_rd64(rec->va_out_phys);
+        if (!(iova & CH_MMA_IOVA_BASE) || (iova & 0xfff)) {
+            continue; /* not written yet or implausible */
+        }
+        low = (uint32_t)(iova & 0xffffffffULL);
+        /* Walk the (start,size) run list; IOVA pages are sequential. */
+        {
+            uint32_t iova_page = low >> 12;
+            uint32_t pos;
+            uint64_t learned = 0;
+            for (pos = 0; pos + 16 <= rec->pa_list_len; pos += 16) {
+                uint64_t start = ch_mem_rd64(rec->pa_list_phys + pos);
+                uint64_t size = ch_mem_rd64(rec->pa_list_phys + pos + 8);
+                uint64_t p;
+                if (!size || size > 0x2000000) {
+                    break;
+                }
+                for (p = 0; p < size; p += 0x1000) {
+                    ch_mma_insert(iova_page, start + p);
+                    iova_page++;
+                    learned++;
+                }
+            }
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-mma: rec%d iova=0x%llx pages=%llu\n",
+                          r, (unsigned long long)iova,
+                          (unsigned long long)learned);
+        }
+        rec->resolved = true;
+        (void)pa; (void)off; (void)total;
+    }
+}
+
+/* Translate a MIU0 bus address produced from a 32-bit GE/GOP register value.
+ * Returns the backing physical page base + offset when the page is a learned
+ * IOVA mapping, or the input unchanged otherwise. */
+static hwaddr ch_mma_translate(hwaddr addr)
+{
+    uint32_t low;
+    uint32_t page;
+    uint64_t phys;
+    if (addr < MIU0_BUS_BASE || addr >= MIU1_BUS_BASE) {
+        return addr;
+    }
+    low = (uint32_t)(addr - MIU0_BUS_BASE);
+    page = low >> 12;
+    if (!ch_mma_lookup(page, &phys)) {
+        ch_mma_learn();
+        if (!ch_mma_lookup(page, &phys)) {
+            return addr;
+        }
+    }
+    return (hwaddr)(phys + (low & 0xfff));
+}
+
+static bool ge_rw_iova(hwaddr addr, void *buf, hwaddr len, bool write)
+{
+    /* Split every transfer at 4k boundaries: the backing pages of an IOVA
+     * buffer are physically scattered, so bulk contiguous access is only
+     * valid within one page. */
+    uint8_t *p = buf;
+    hwaddr done = 0;
+    while (done < len) {
+        hwaddr chunk = MIN(len - done, 0x1000 - (addr & 0xfff));
+        hwaddr taddr = ch_mma_translate(addr);
+        if (!ge_rw(taddr, p + done, chunk, write)) {
+            return false;
+        }
+        done += chunk;
+        addr += chunk;
+    }
+    return true;
 }

@@ -91,31 +91,63 @@ static QEMUTimer *ch_m7322_kick_timer;
 static qemu_irq ch_fcie_irq;
 static qemu_irq ch_sdio_irq;
 
-/* M7322 XC 2DMenuLoad client busy/start registers, in the kernel driver's
+/* M7322 XC 2DMenuLoad client register layout, in the kernel driver's
  * 32-bit spread-register numbering. The physical RIU byte offset is twice
- * this number. Client 16 uses bank 0x1f; clients 17 and up use the packed
- * 0x3exx client array. */
-static const uint32_t ch_xc_mload_status_regs[] = {
-    0x131f04,
-    0x133e66, 0x133e6a, 0x133e6e, 0x133e72, 0x133e76,
-    0x133e82, 0x133e86, 0x133e8a, 0x133e8e, 0x133e92, 0x133e96,
-    0x133ea2, 0x133ea6, 0x133eaa, 0x133eae, 0x133eb2, 0x133eb6,
-    0x133ec2, 0x133ec6, 0x133eca, 0x133ece, 0x133ed2, 0x133ed6,
-    0x133ee2, 0x133ee6, 0x133eea, 0x133eee, 0x133ef2, 0x133ef6,
+ * this number. Client 16 uses the classic bank-0x1f layout; clients 17 and
+ * up use the packed 0x3exx array, where the control register also carries
+ * the high base-address bits in [9:0] and bit15 is busy/start. */
+typedef struct ChXcMloadClient {
+    uint32_t status;
+    uint32_t depth;
+    uint32_t base_lo;
+    uint32_t base_hi; /* zero: high bits share the status register */
+} ChXcMloadClient;
+
+static const ChXcMloadClient ch_xc_mload_clients[] = {
+    { 0x131f04, 0x131f02, 0x131f06, 0x131f08 },
+    { 0x133e66, 0x133e10, 0x133e64, 0 },
+    { 0x133e6a, 0x133e12, 0x133e68, 0 },
+    { 0x133e6e, 0x133e14, 0x133e6c, 0 },
+    { 0x133e72, 0x133e16, 0x133e70, 0 },
+    { 0x133e76, 0x133e18, 0x133e74, 0 },
+    { 0x133e82, 0x133e20, 0x133e80, 0 },
+    { 0x133e86, 0x133e22, 0x133e84, 0 },
+    { 0x133e8a, 0x133e24, 0x133e88, 0 },
+    { 0x133e8e, 0x133e26, 0x133e8c, 0 },
+    { 0x133e92, 0x133e28, 0x133e90, 0 },
+    { 0x133e96, 0x133e2a, 0x133e94, 0 },
+    { 0x133ea2, 0x133e30, 0x133ea0, 0 },
+    { 0x133ea6, 0x133e32, 0x133ea4, 0 },
+    { 0x133eaa, 0x133e34, 0x133ea8, 0 },
+    { 0x133eae, 0x133e36, 0x133eac, 0 },
+    { 0x133eb2, 0x133e38, 0x133eb0, 0 },
+    { 0x133eb6, 0x133e3a, 0x133eb4, 0 },
+    { 0x133ec2, 0x133e40, 0x133ec0, 0 },
+    { 0x133ec6, 0x133e42, 0x133ec4, 0 },
+    { 0x133eca, 0x133e44, 0x133ec8, 0 },
+    { 0x133ece, 0x133e46, 0x133ecc, 0 },
+    { 0x133ed2, 0x133e48, 0x133ed0, 0 },
+    { 0x133ed6, 0x133e4a, 0x133ed4, 0 },
+    { 0x133ee2, 0x133e50, 0x133ee0, 0 },
+    { 0x133ee6, 0x133e52, 0x133ee4, 0 },
+    { 0x133eea, 0x133e54, 0x133ee8, 0 },
+    { 0x133eee, 0x133e56, 0x133eec, 0 },
+    { 0x133ef2, 0x133e58, 0x133ef0, 0 },
+    { 0x133ef6, 0x133e5a, 0x133ef4, 0 },
 };
 
-static bool ch_is_xc_mload_status_addr(hwaddr offset)
+static const ChXcMloadClient *ch_xc_mload_client(hwaddr offset)
 {
     hwaddr reg = offset / 2;
     if (offset & 1) {
-        return false;
+        return NULL;
     }
-    for (unsigned i = 0; i < ARRAY_SIZE(ch_xc_mload_status_regs); i++) {
-        if (reg == ch_xc_mload_status_regs[i]) {
-            return true;
+    for (unsigned i = 0; i < ARRAY_SIZE(ch_xc_mload_clients); i++) {
+        if (reg == ch_xc_mload_clients[i].status) {
+            return &ch_xc_mload_clients[i];
         }
     }
-    return false;
+    return NULL;
 }
 
 static uint32_t ch_ldw(uint64_t addr)
@@ -208,6 +240,72 @@ static uint8_t *ch_miu0_host;
 static uint64_t ch_miu0_host_size;
 static bool ch_auth_patch_done;
 
+static uint64_t ch_le64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        v |= (uint64_t)p[i] << (8 * i);
+    }
+    return v;
+}
+
+/* Execute one spread-mode 64-bit MLoad command list. The M7322 driver
+ * programs base addresses in 32-byte MIU units and depth in 32-byte memory
+ * words, so each depth unit contains four 8-byte commands. Commands write
+ * little-endian halfwords through the same non-PM RIU window:
+ * bits [15:0] data, [22:16] byte-address/2, [38:23] bank, [63:48] mask. */
+static void ch_xc_mload_execute(uint8_t *regs, const ChXcMloadClient *client)
+{
+    hwaddr status_off = (hwaddr)client->status * 2;
+    hwaddr depth_off = (hwaddr)client->depth * 2;
+    hwaddr base_lo_off = (hwaddr)client->base_lo * 2;
+    hwaddr base_hi_off = client->base_hi ? (hwaddr)client->base_hi * 2 :
+                                           status_off;
+    uint16_t depth = ch_fcie_reg(regs, depth_off);
+    uint32_t base_units = ch_fcie_reg(regs, base_lo_off) |
+        ((uint32_t)(ch_fcie_reg(regs, base_hi_off) & 0x03ff) << 16);
+    uint64_t miu = (uint64_t)base_units << 5;
+    uint64_t bytes = (uint64_t)depth << 5;
+    unsigned commands = depth * 4;
+    unsigned applied = 0;
+
+    if (!depth || !ch_miu0_host || miu >= ch_miu0_host_size ||
+        bytes > ch_miu0_host_size - miu || commands > 4096) {
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-xc-mload: invalid list base=0x%llx depth=%u\n",
+                      (unsigned long long)miu, depth);
+        return;
+    }
+
+    for (unsigned i = 0; i < commands; i++) {
+        uint64_t cmd = ch_le64(ch_miu0_host + miu + i * 8);
+        uint16_t data = cmd & 0xffff;
+        uint16_t mask = (cmd >> 48) & 0xffff;
+        uint32_t reg = ((uint32_t)((cmd >> 23) & 0xffff) << 8) |
+                       (((uint32_t)(cmd >> 16) & 0x7f) << 1);
+        uint64_t roff = (uint64_t)reg * 2;
+        if (!mask) {
+            continue;
+        }
+        if (roff + 1 >= CH_RIU_TEST_SIZE) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-xc-mload: out-of-window reg=0x%x cmd%u\n",
+                          reg, i);
+            continue;
+        }
+        uint16_t old = ch_fcie_reg(regs, roff);
+        uint16_t val = (old & ~mask) | (data & mask);
+        regs[roff] = val;
+        regs[roff + 1] = val >> 8;
+        applied++;
+    }
+    if (ch_trace_regs()) {
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-xc-mload: status=0x%x base=0x%llx depth=%u applied=%u\n",
+                      client->status, (unsigned long long)miu, depth, applied);
+    }
+}
+
 static void ch_auth_patch_poll(void)
 {
     static const uint8_t prologue[8] = {
@@ -245,11 +343,104 @@ static void ch_auth_patch_poll(void)
     }
 }
 
+#define CH_RIU_HEAT_ENTRIES (CH_RIU_TEST_SIZE / 2)
+static uint32_t ch_riu_read_heat[CH_RIU_HEAT_ENTRIES];
+static uint32_t ch_riu_write_heat[CH_RIU_HEAT_ENTRIES];
+static int64_t ch_riu_heat_next_dump;
+static int ch_riu_heat_enabled = -1;
+
+static bool ch_riu_heat_active(void)
+{
+    if (ch_riu_heat_enabled < 0) {
+        ch_riu_heat_enabled = getenv("CH_MMIO_HEATMAP") != NULL;
+    }
+    return ch_riu_heat_enabled;
+}
+
+static void ch_riu_heat_count(uint32_t *heat, hwaddr offset)
+{
+    hwaddr idx = offset / 2;
+    if (idx < CH_RIU_HEAT_ENTRIES && heat[idx] != UINT32_MAX) {
+        heat[idx]++;
+    }
+}
+
+static void ch_riu_heat_dump(void)
+{
+    struct {
+        uint32_t count;
+        uint32_t offset;
+    } top_read[8], top_write[8];
+    bool any = false;
+
+    if (!ch_riu_heat_active()) {
+        return;
+    }
+    memset(top_read, 0, sizeof(top_read));
+    memset(top_write, 0, sizeof(top_write));
+    for (uint32_t i = 0; i < CH_RIU_HEAT_ENTRIES; i++) {
+        uint32_t count = ch_riu_read_heat[i];
+        for (unsigned j = 0; j < ARRAY_SIZE(top_read); j++) {
+            if (count > top_read[j].count) {
+                memmove(&top_read[j + 1], &top_read[j],
+                        (ARRAY_SIZE(top_read) - j - 1) * sizeof(top_read[0]));
+                top_read[j].count = count;
+                top_read[j].offset = i * 2;
+                break;
+            }
+        }
+        count = ch_riu_write_heat[i];
+        for (unsigned j = 0; j < ARRAY_SIZE(top_write); j++) {
+            if (count > top_write[j].count) {
+                memmove(&top_write[j + 1], &top_write[j],
+                        (ARRAY_SIZE(top_write) - j - 1) * sizeof(top_write[0]));
+                top_write[j].count = count;
+                top_write[j].offset = i * 2;
+                break;
+            }
+        }
+    }
+    for (unsigned j = 0; j < ARRAY_SIZE(top_read); j++) {
+        if (top_read[j].count > 10000) {
+            uint32_t off = top_read[j].offset;
+            uint32_t val = 0;
+            if (ch_riu_regs && off + 1 < CH_RIU_TEST_SIZE) {
+                val = ch_riu_regs[off] | ((uint32_t)ch_riu_regs[off + 1] << 8);
+            }
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-mmio-heat: read  0x%05x count=%u value=0x%04x\n",
+                          off, top_read[j].count, val);
+            any = true;
+        }
+        if (top_write[j].count > 10000) {
+            uint32_t off = top_write[j].offset;
+            uint32_t val = 0;
+            if (ch_riu_regs && off + 1 < CH_RIU_TEST_SIZE) {
+                val = ch_riu_regs[off] | ((uint32_t)ch_riu_regs[off + 1] << 8);
+            }
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-mmio-heat: write 0x%05x count=%u value=0x%04x\n",
+                          off, top_write[j].count, val);
+            any = true;
+        }
+    }
+    if (any) {
+        qemu_log_mask(LOG_UNIMP, "ch-mmio-heat: ---\n");
+    }
+    memset(ch_riu_read_heat, 0, sizeof(ch_riu_read_heat));
+    memset(ch_riu_write_heat, 0, sizeof(ch_riu_write_heat));
+}
+
 static void ch_m7322_kick_cb(void *opaque)
 {
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_HOST);
     ch_m7322_kick_parked();
     ch_m7322_bridge_release();
     ch_auth_patch_poll();
+    if (now >= ch_riu_heat_next_dump) {
+        ch_riu_heat_dump();
+        ch_riu_heat_next_dump = now + 5LL * 1000 * 1000 * 1000;
+    }
     timer_mod(ch_m7322_kick_timer,
               qemu_clock_get_ns(QEMU_CLOCK_HOST) + 50 * 1000 * 1000);
 }
@@ -294,6 +485,9 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
     uint16_t old_sdio_event = ch_fcie_reg(regs, 0x241e00);
     uint16_t old_sdio_ctrl = ch_fcie_reg(regs, 0x241e30);
 
+    if (ch_riu_heat_active()) {
+        ch_riu_heat_count(ch_riu_write_heat, offset);
+    }
     /* STR presence ping at 0x1F001D54: firmware writes 0xbabe and polls for
      * the 0xdead acknowledgement normally produced by the secure agent.
      * Answer instantly; no resident STR agent is emulated yet. */
@@ -363,18 +557,34 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         regs[0x241e00] = now;
         regs[0x241e00 + 1] = now >> 8;
     }
-    /* XC 2DMenuLoad completion. KHal_XC_MLoad_set_on_off() starts a
-     * client by setting bit15 of its status/control register; hardware
-     * clears the same bit when the command-list transfer is complete.
-     * Model the transfer synchronously at the register interface. The
-     * command-list DMA writeback itself is not implemented yet, but this
-     * preserves the architected busy/done handshake instead of leaving
-     * every client permanently busy. */
-    if (size == 2 && ch_is_xc_mload_status_addr(offset) &&
-        (ch_fcie_reg(regs, offset) & 0x8000)) {
-        uint16_t done = ch_fcie_reg(regs, offset) & ~0x8000;
-        regs[offset] = done;
-        regs[offset + 1] = done >> 8;
+    /* GOP register-write acknowledgement. HAL_GOP_SetGOPACK() triggers a
+     * register latch by setting bits 12-15 of GOP_BAK_SEL (or bit4 of
+     * GOP_BAK_SEL_EX for GOP4); hardware clears the bit once the new
+     * register bank has been latched. HAL_GOP_GetGOPACK() interprets a
+     * still-set bit as "not acknowledged" and spins. The direct hardware
+     * addresses are the doubled forms of GOP_REG_DIRECT_BASE+0xfe/f8. */
+    if (offset <= 0x2405fc && offset + size > 0x2405fc) {
+        uint16_t ack = ch_fcie_reg(regs, 0x2405fc) & ~0xf000;
+        regs[0x2405fc] = ack;
+        regs[0x2405fc + 1] = ack >> 8;
+    }
+    if (offset <= 0x2405f0 && offset + size > 0x2405f0) {
+        uint16_t ack = ch_fcie_reg(regs, 0x2405f0) & ~0x0010;
+        regs[0x2405f0] = ack;
+        regs[0x2405f0 + 1] = ack >> 8;
+    }
+    /* XC 2DMenuLoad command-list engine. KHal_XC_MLoad_set_on_off() starts
+     * a client by setting bit15 of its status/control register; hardware
+     * fetches the DRAM command list, applies the register writes and then
+     * clears bit15. Execute the list synchronously at the same boundary. */
+    if (size == 2 && (ch_fcie_reg(regs, offset) & 0x8000)) {
+        const ChXcMloadClient *client = ch_xc_mload_client(offset);
+        if (client) {
+            ch_xc_mload_execute(regs, client);
+            uint16_t done = ch_fcie_reg(regs, offset) & ~0x8000;
+            regs[offset] = done;
+            regs[offset + 1] = done >> 8;
+        }
     }
     /* Empty SDIO slot command completion. The M7322's Wi-Fi is a USB
      * RTL8761BU dongle and the internal SDIO host has no card. Hardware
@@ -607,6 +817,9 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
 {
     uint64_t value = ch_riu_state_read(opaque, offset, size);
 
+    if (ch_riu_heat_active()) {
+        ch_riu_heat_count(ch_riu_read_heat, offset);
+    }
     /* eFuse/secure command status at 0x1F0040A0: bit 0x2000 is a busy flag
      * the hardware clears when the command completes. Model instant
      * completion so firmware polling does not stall. */
@@ -633,8 +846,21 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
     /* GE command-queue status. The MStar driver uses the upper queue fields
      * as free-entry counters and waits before writing even the first command.
      * Model an idle queue: CMDQ has 8 free entries and CMDQ2 has 16. */
-    if (offset == 0x20501c && size == 2) {
+    if (offset == CH_GE0_BASE + 0x1c && size == 2) {
         value = (value & ~0xfff8ULL) | (8U << 11) | (16U << 3);
+    }
+    /* TGPIO0..3 are used by board bit-banged buses on this class of MStar
+     * hardware. In the GPIO block each logical register packs OUT in bit0,
+     * OEN in bit1 and IN in bit2. OEN=1 means input/high-impedance; with no
+     * external device driving the line its pull-up makes IN read high. When
+     * OEN=0 the pad is driven and IN loops back the programmed OUT level. */
+    if (offset >= 0x20571a && offset <= 0x205720 &&
+        !(offset & 1) && size == 2) {
+        if (value & BIT(1)) {
+            value |= BIT(2);
+        } else {
+            value = (value & ~BIT(2)) | ((value & BIT(0)) << 2);
+        }
     }
     /* Boot-mode strap at 0x1F001CE0: the TEE loader's is_str helper reads a
      * u16 here and reports STR-present when (val & 0xF000) != 0xF000. With
@@ -644,6 +870,13 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
      * cold-boot pattern so the normal load path runs. */
     if (offset == 0x1ce0 && size == 2) {
         value |= 0xf000;
+    }
+    /* Chip identity at 0x1F001E00: utopia SYS_Init reads the DeviceId u16
+     * here and the IP authentication compares it against the customer key.
+     * The U43H7L key expects 0x00e8 for the M7322; with zeroed registers
+     * the check failed and msrv aborted on every boot. */
+    if (offset == 0x1e00 && size == 2) {
+        value = (value & ~0xffffULL) | 0x00e8;
     }
     /* TSP0 DMA done flag at 0x1F202BE8 (TSP_CTRL, NON_PM reg 0x15F4):
      * OP-TEE programs TSP_DMA_RADDR/RNUM then writes a start command and

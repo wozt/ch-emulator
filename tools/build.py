@@ -141,6 +141,7 @@ def install_overlay(source, overlay_dir):
         if dest.exists():
             current = dest.read_bytes()
             if current == board:
+                installed[dest.name] = hashlib.sha256(board).hexdigest()
                 continue
             digest = hashlib.sha256(current).hexdigest()
             if (digest not in allowed and
