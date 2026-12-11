@@ -396,6 +396,36 @@ correct times (chicken's TimerManager connect retry loop was the visible
 victim), and the IR-phase stall dynamics change since msleep-based
 delays are no longer compressed.
 
+## Update 2026-12-11 (3) — vsync alive, UART irq wired, display root-caused to userspace
+
+Post-clock-fix validation boot findings:
+
+- **GOP vsync delivery confirmed working**: PC sampling catches the guest
+  inside `MHal_GFLIP_IsVSyncInt`/`MDrv_GFLIP_ProcessIRQ`/`MDrv_GFLIP_ClearIRQ`
+  during normal operation, with zero rcu stalls (50/50 duty-cycled level irq).
+- **The display pipeline itself is correct**: GE clears a 1920x1080 ARGB8888
+  framebuffer at 0x207eb000 to black and GOP2 scans it at pitch 7680 with
+  alpha 255. The on-screen multicolour noise is NOT a scanout bug: the UI
+  allocates and clears the framebuffer, then the userspace graphics chain
+  fails (chicken/cobalt socket), the memory is freed and reused by unrelated
+  data, and scanout faithfully shows that garbage. Black-then-noise is the
+  signature of correct emulation of a dead UI.
+- **chicken no longer asserts on TimerManager**: with correct time the
+  connect retry loop waits real seconds and `[SVCMGR] add_service
+  mstar.TimerManager` completes in time. Next failure in chain:
+  `[WUIS][CobaltSocketClient] ConnectTo Socket connect failed, errno: 2`.
+- **UART input root cause**: the 16550 mmio uart was created with a NULL
+  irq, so rx bytes never interrupted the 8250 driver. Real TV
+  /proc/interrupts: `32: ... GIC-0 32 Edge serial` -- wired to pin 0.
+  Real TV irq map also confirms: GOP=52, IR=130, ehci usb1/2/3/4=65/39/68/94.
+- **IR stall (~625 s) is a pure timer sleep**: all cpus sit in
+  cpu_v7_do_idle during the stall; the sleeping waiter is invisible to PC
+  sampling. Not a polling/retry loop. Stalls ends reproducibly at guest
+  time ~628 s when the kernel execs init. Open: which wait it is; a debug
+  eMMC image with `initcall_debug ignore_loglevel` in bootargs (replacing
+  `quiet`) was prepared via /tmp/emmc-debug.img (envfix format: crc32(zlib)
+  over 0xFFFC bytes at eMMC 0x674000+0x684000, rescue pair 0x6e0000/0x6f0000).
+
 ## Update 2026-12-11 — userspace reached; IR-phase stall analyzed; audio panic frontier
 
 The boot is **not stuck** after `[IR_DEBUG] mstar_ir_balance_file_clean`:
