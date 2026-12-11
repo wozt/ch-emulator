@@ -37,6 +37,11 @@ ARMCPU *ch_cpu_ram_at(MachineState *ms, hwaddr base, int64_t mpidr)
         ch_ram_mapped = true;
     }
     cpu = object_new(ms->cpu_type);
+    /* The M7322 architected timers tick at 12 MHz on real hardware. QEMU
+     * defaults to 62.5 MHz (backcompat) or 1 GHz, which made guest time
+     * run 5.2x faster than wall clock (measured 5.208 ~= 62.5/12) since
+     * the vendor kernel timekeeps against the hardware frequency. */
+    object_property_set_int(cpu, "cntfrq", 12000000, &error_fatal);
     if (mpidr >= 0) {
         object_property_set_int(cpu, "mp-affinity", mpidr, &error_fatal);
     }
