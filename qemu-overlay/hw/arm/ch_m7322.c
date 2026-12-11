@@ -139,32 +139,41 @@ static void ch_gop_update_irq(uint8_t *regs)
             level = 1;
         }
     }
-    qemu_set_irq(ch_gop_irq, level);
+    /* The line is phase-driven by the vsync tick; the driver-visible
+     * mask only gates whether handler processing sees the status bit. */
+    (void)level;
 }
 
 static void ch_gop_vsync_tick(uint8_t *regs)
 {
+    static int phase;
     int i;
 
     if (!regs) {
         return;
     }
-    /* Refresh the VS0 status bits: clear the previous tick's flag in case
-     * the driver did not consume it, then set a fresh one. The irq itself
-     * is pulsed rather than level-driven: a level line that the guest
-     * fails to acknowledge wedges the CPU in the irq handler (observed
-     * as rcu_preempt stalls and a dead boot), while a missed pulse only
-     * costs one frame of flip latency. */
-    for (i = 0; i < 3; i++) {
-        uint32_t off = ch_gop_int_offs[i];
-        uint16_t v = regs[off] | ((uint16_t)regs[off + 1] << 8);
-        v &= ~BIT(8);
-        v |= BIT(8);
-        regs[off] = v & 0xff;
-        regs[off + 1] = v >> 8;
-    }
-    if (ch_gop_irq) {
-        qemu_irq_pulse(ch_gop_irq);
+    /* 50/50 duty-cycled level irq. qemu_irq_pulse is invisible in TCG
+     * (assert+deassert in one event-loop step, the vcpu never runs), and
+     * a permanently-held line wedges the cpu in the irq handler when the
+     * guest's acknowledge path is incomplete (observed: rcu stalls, dead
+     * boot). Raising the line for exactly one tick and dropping it for
+     * the next guarantees the handler both fires (the line is high for
+     * 50 ms of real cpu execution) and the cpu always escapes. */
+    phase ^= 1;
+    if (phase) {
+        for (i = 0; i < 3; i++) {
+            uint32_t off = ch_gop_int_offs[i];
+            uint16_t v = regs[off] | ((uint16_t)regs[off + 1] << 8);
+            v &= ~BIT(8);
+            v |= BIT(8);
+            regs[off] = v & 0xff;
+            regs[off + 1] = v >> 8;
+        }
+        if (ch_gop_irq) {
+            qemu_set_irq(ch_gop_irq, 1);
+        }
+    } else if (ch_gop_irq) {
+        qemu_set_irq(ch_gop_irq, 0);
     }
 }
 
