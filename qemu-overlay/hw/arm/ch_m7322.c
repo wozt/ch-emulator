@@ -1668,7 +1668,7 @@ static void ch_m7322_start(MachineState *ms)
     ch_miu0_size = ms->ram_size;
     ch_miu0_host = memory_region_get_ram_ptr(ms->ram);
     ch_miu0_host_size = ms->ram_size;
-    ch_mstar_devices(ms, 3);
+    ch_mstar_devices(ms, 3, qdev_get_gpio_in(gic, 32 - GIC_INTERNAL));
     ch_xiu_init(ms);
     ch_timer_init(ms);
     ch_display_init(ms);

@@ -217,7 +217,7 @@ void ch_mstar_reset(void *opaque)
     memset(ch_riu_samples, 0, sizeof(ch_riu_samples));
     memset(ch_riu_writes, 0, sizeof(ch_riu_writes));
 }
-void ch_mstar_devices(MachineState *ms, int regshift)
+void ch_mstar_devices(MachineState *ms, int regshift, qemu_irq uart_irq)
 {
     MemoryRegion *riu = g_new0(MemoryRegion, 1);
     uint8_t *regs = g_malloc0(CH_RIU_TEST_SIZE);
@@ -236,14 +236,18 @@ void ch_mstar_devices(MachineState *ms, int regshift)
      * put the RIU backing at lower priority so the UART wins. */
     memory_region_add_subregion_overlap(get_system_memory(), CH_RIU_TEST_BASE,
                                         riu, -1);
-    serial_mm_init(get_system_memory(), CH_UART_CANDIDATE, regshift, NULL,
+    /* Real M7322 wiring: console UART is GIC irq 32 on the stock kernel
+     * (/proc/interrupts on the TV: "32: ... GIC-0 32 Edge serial"), which
+     * is pin 0 of the emulated SPI block. Without the irq the 8250 driver
+     * never reads the rx fifo and the boot shell ignores all input. */
+    serial_mm_init(get_system_memory(), CH_UART_CANDIDATE, regshift, uart_irq,
                    115200, serial_hd(0), DEVICE_LITTLE_ENDIAN);
 }
 
 static void ch_mstar_start(MachineState *ms)
 {
     ch_cpu_ram_init(ms);
-    ch_mstar_devices(ms, 2);
+    ch_mstar_devices(ms, 2, NULL);
 }
 
 void ch_mstar_init(MachineClass *mc)

@@ -136,7 +136,7 @@ void ch_emulator_init(MachineState *ms);
 void ch_emulator32_machine_init(MachineClass *mc);
 void ch_mstar_init(MachineClass *mc);
 void ch_mstar_reset(void *opaque);
-void ch_mstar_devices(MachineState *ms, int regshift);
+void ch_mstar_devices(MachineState *ms, int regshift, qemu_irq uart_irq);
 uint64_t ch_riu_state_read(void *opaque, hwaddr offset, unsigned size);
 void ch_riu_state_write(void *opaque, hwaddr offset, uint64_t value,
                         unsigned size);
