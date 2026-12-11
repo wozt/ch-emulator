@@ -518,3 +518,36 @@ in ch-display or a new timer and implement the status bit semantics.
 Also note MDrv_GOP_TLBEnable exists in the same ioctl path: the GOP has
 a real TLB for IOVA translation of GWIN fetches, which will need the
 same attention once vsync unblocks layer init.
+
+## GOP vsync emulation (2026-12-11)
+
+The DirectFB display-layer init chain (GetDisplayLayer / CSC tuning /
+SetGOPExtAdjust ioctls) goes through the kernel GFLIP driver, whose flip
+queue is consumed at panel vsync. Emulation added in ch_m7322.c:
+
+- 50 ms vsync tick sets the VS0 status bit (bit8) in the GOP INT status
+  registers (bank-mapped offsets 0x240420/0x240a20/0x241420) and pulses
+  GIC SPI 20 (E_IRQ_GOP, linux irq 52 with 1-to-1 SPI mapping).
+- The irq MUST be pulsed, not level-driven: the first level-driven
+  version wedged cpu0 in the irq handler (bit never acknowledged
+  quickly enough -> line stuck high -> infinite re-entry, 117+
+  rcu_preempt stalls, boot never reached userspace). With the pulse
+  model: zero RCU stalls, zero panic, boot reaches BIGBANG/Cobalt
+  userspace again.
+- Driver-side clear path: masking the interrupt (bit0 set in the INT
+  register) clears the latched VS0 status bit in the emulated register
+  block; the status bit is refreshed every tick regardless.
+
+Also fixed in the same round: the GE command-queue status emulation
+(CH_GE0_BASE+0x1c) now reports 16 free entries in both the CMDQ1
+(bits 7:3) and CMDQ2 (bits 15:11) fields - MHal_GFLIP_IsTagIDBack
+requires >= 16 in both before treating a flip tag as consumed, and the
+previous idle model failed that test, blocking the entire GFLIP path.
+
+Note: the "BootLogo is using DFB Layer [2]" + GetDisplayLayer warning
+sequence ALSO appears on the real TV (boot_test.log) - it is stock
+behaviour, not an emulator defect.
+
+Remaining for visual validation: boot with DISPLAY_BACKEND=sdl and
+check whether the GWINs stay enabled past the bootlogo phase and the
+scanout shows the real UI.

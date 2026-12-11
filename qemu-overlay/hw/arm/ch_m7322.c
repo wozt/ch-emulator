@@ -90,6 +90,65 @@ static QEMUTimer *ch_m7322_kick_timer;
 
 static qemu_irq ch_fcie_irq;
 static qemu_irq ch_sdio_irq;
+static qemu_irq ch_gop_irq;
+
+/* GOP vsync interrupt model. The MStar GFLIP driver consumes queued flip
+ * commands inside the GOP vsync irq handler; with no display timing
+ * hardware emulated the irq never fires and every GFLIP-dependent ioctl
+ * (CSC tuning, ext adjust, layer init) fails, killing DirectFB. Model a
+ * periodic vsync: the kick timer sets the VS0 status bit in REG_GOP_INT
+ * (byte 0x240420/0x240a20/0x241420 for GOP ctrl banks 0/3/6, per the
+ * m7322 HAL: RIU u16 index (0x8<<1) + 0x20200 + (bk<<8), times two for
+ * byte units in the aperture) and raises the GOP irq. The irq line is
+ * high when the status bit is set and the VS0 mask bit (bit0) is clear;
+ * masking the interrupt (the driver's ClearIRQ sequence) clears the
+ * status so each vsync is processed exactly once. Linux irq 52
+ * (E_IRQ_GOP = 32+16+4 in the 1:1 SPI mapping) is SPI 20. */
+static const uint32_t ch_gop_int_offs[3] = { 0x240420, 0x240a20, 0x241420 };
+
+static void ch_gop_update_irq(uint8_t *regs)
+{
+    int level = 0;
+    int i;
+
+    if (!ch_gop_irq) {
+        return;
+    }
+    for (i = 0; i < 3; i++) {
+        uint32_t off = ch_gop_int_offs[i];
+        uint16_t v = regs[off] | ((uint16_t)regs[off + 1] << 8);
+        if ((v & BIT(8)) && !(v & BIT(0))) {
+            level = 1;
+        }
+    }
+    qemu_set_irq(ch_gop_irq, level);
+}
+
+static void ch_gop_vsync_tick(uint8_t *regs)
+{
+    int i;
+
+    if (!regs) {
+        return;
+    }
+    /* Refresh the VS0 status bits: clear the previous tick's flag in case
+     * the driver did not consume it, then set a fresh one. The irq itself
+     * is pulsed rather than level-driven: a level line that the guest
+     * fails to acknowledge wedges the CPU in the irq handler (observed
+     * as rcu_preempt stalls and a dead boot), while a missed pulse only
+     * costs one frame of flip latency. */
+    for (i = 0; i < 3; i++) {
+        uint32_t off = ch_gop_int_offs[i];
+        uint16_t v = regs[off] | ((uint16_t)regs[off + 1] << 8);
+        v &= ~BIT(8);
+        v |= BIT(8);
+        regs[off] = v & 0xff;
+        regs[off + 1] = v >> 8;
+    }
+    if (ch_gop_irq) {
+        qemu_irq_pulse(ch_gop_irq);
+    }
+}
 
 /* M7322 XC 2DMenuLoad client register layout, in the kernel driver's
  * 32-bit spread-register numbering. The physical RIU byte offset is twice
@@ -510,6 +569,7 @@ static void ch_m7322_kick_cb(void *opaque)
     ch_m7322_bridge_release();
     ch_auth_patch_poll();
     ch_audio_shm_poll();
+    ch_gop_vsync_tick(ch_riu_regs);
     if (now >= ch_riu_heat_next_dump) {
         ch_riu_heat_dump();
         ch_riu_heat_next_dump = now + 5LL * 1000 * 1000 * 1000;
@@ -587,6 +647,23 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                       (unsigned long long)value);
     }
     ch_riu_state_write(opaque, offset, value, size);
+    /* GOP_INT writes: masking VS0 (bit0 set) acknowledges the emulated
+     * vsync status bit so the driver's ClearIRQ sequence completes. */
+    {
+        int gi;
+        for (gi = 0; gi < 3; gi++) {
+            uint32_t goff = ch_gop_int_offs[gi];
+            if (offset + size > goff && offset < goff + 2) {
+                uint16_t nv = regs[goff] | ((uint16_t)regs[goff + 1] << 8);
+                if (nv & BIT(0)) {
+                    nv &= ~BIT(8);
+                    regs[goff] = nv & 0xff;
+                    regs[goff + 1] = nv >> 8;
+                }
+                ch_gop_update_irq(regs);
+            }
+        }
+    }
     /* CA55 clock-frequency measurement unit in the MCU/ARM clockgen bank.
      * Linux clears bit0 then starts a measurement by setting it; hardware
      * sets bit1 when the frequency counter is valid. The exact CPU clock is
@@ -978,9 +1055,11 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
     }
     /* GE command-queue status. The MStar driver uses the upper queue fields
      * as free-entry counters and waits before writing even the first command.
-     * Model an idle queue: CMDQ has 8 free entries and CMDQ2 has 16. */
+     * Model an idle queue: both CMDQ fields report 16 free entries, the
+ * minimum MHal_GFLIP_IsTagIDBack accepts before treating the GE as idle
+ * and the flip tag as returned. */
     if (offset == CH_GE0_BASE + 0x1c && size == 2) {
-        value = (value & ~0xfff8ULL) | (8U << 11) | (16U << 3);
+        value = (value & ~0xfff8ULL) | (16U << 11) | (16U << 3);
     }
     /* TGPIO0..3 are used by board bit-banged buses on this class of MStar
      * hardware. In the GPIO block each logical register packs OUT in bit0,
@@ -1376,6 +1455,7 @@ static void ch_m7322_start(MachineState *ms)
     sysbus_mmio_map(bus, 0, 0x16001000ULL);
     sysbus_mmio_map(bus, 1, 0x16002000ULL);
     ch_fcie_irq = qdev_get_gpio_in(gic, CH_FCIE_GIC_INPUT);
+    ch_gop_irq = qdev_get_gpio_in(gic, 52 - GIC_INTERNAL);
     ch_sdio_irq = qdev_get_gpio_in(gic, CH_SDIO_GIC_INPUT);
 
     /* The M7322 kernel still probes a legacy ARM SCU-compatible block at
