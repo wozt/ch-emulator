@@ -468,3 +468,28 @@ work (uart-input.sock bytes never reach the shell — UART rx path in
 the machine is unimplemented). Live inspection of the guest therefore
 still has no channel; fixing UART RX or adding a network device are
 the two candidate enablers.
+
+## Graphics path analysis (2026-12-11 evening)
+
+Instrumented ch-display GWIN decode (logged on every signature change).
+Findings from a full SDL boot:
+
+- Scanout parameter decode is CORRECT: gop2 bootlogo plane fmt=5
+  (ARGB8888) addr=0x207eb000 pitch=7680 1920x1080; gop1 video plane
+  fmt=9 (YUV422) addr=0x34400000 pitch=3840 - all sane values.
+- Framebuffer memory is NOT noise at scanout time: fb at 0x34400000
+  holds proper YUV422 black (0x80/0x00 pattern), bootlogo fb holds real
+  written data. The earlier noise screenshot was a transitional artifact.
+- OP-TEE IS responding to SMCs in the emulator (ch-smcarg dumps show
+  live request/response traffic at shm 0x5f908000/0x5f909000, funcs
+  6/0xa/0xd with pointers+sizes) - the MMA service is not dead.
+- REAL BLOCKER: after the bootlogo phase all GWINs end up DISABLED and
+  never re-enable. tvos (PID 1450) fails to initialize its DirectFB
+  display layer:
+      DirectFBError [pDfb->GetDisplayLayer() failed]: Initialization error!
+      DirectFBError [pLayer->SetGOPExtAdjust() failed]: General failure!
+      [DFB] Set GOP CSC tuning fail, enResult=0
+  i.e. GOP configuration ioctls fail verification in the emulator.
+  Next: reverse which GOP register writes/reads the CSC tuning and
+  ext-adjust ioctls depend on, model the missing register semantics in
+  the RIU/GOP banks.

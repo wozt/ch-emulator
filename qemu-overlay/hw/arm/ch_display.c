@@ -434,6 +434,23 @@ static void ch_display_update(void *opaque)
         now - s->last_redraw_ns < 200 * 1000 * 1000) {
         return;
     }
+    if (sig != s->last_signature) {
+        for (size_t i = 0; i < n; i++) {
+            ChGwinPlane *p = &planes[i];
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-display: gop%u gwin%u ctrl=0x%x fmt=%u"
+                          " addr=0x%llx pitch=%u src=%u,%u %ux%u"
+                          " dst=%u,%u %ux%u alpha=%u blend=%u\n",
+                          p->gop, p->gwin, p->ctrl, p->fmt,
+                          (unsigned long long)p->addr, p->pitch,
+                          p->src_x, p->src_y, p->src_w, p->src_h,
+                          p->dst_x, p->dst_y, p->dst_w, p->dst_h,
+                          p->alpha, p->blend);
+        }
+        if (!n) {
+            qemu_log_mask(LOG_UNIMP, "ch-display: no enabled gwins\n");
+        }
+    }
     s->last_signature = sig;
     s->last_redraw_ns = now;
 
