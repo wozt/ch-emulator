@@ -356,3 +356,25 @@ display-system frontier is `KDrv_XC_2DMLoad_CheckStatus ... mload timeout`
 while the stock services initialize XC/DirectFB. TEEC/HDCP trusted-application
 session failures are also visible; they may be expected for missing secure
 content keys and need separate validation against the real television.
+
+## 2026-12-11 — IP authentication fixed, boot reaches late userspace
+
+Validated end to end (commit 162dedb):
+
+- `[Utopia][IPAUTH]: [Auth OK]`, `AUTH STATUS:1`
+- the msrv abort / application restart loop is gone
+- boot now proceeds into tvos main: DirectFB bootlogo layer setup,
+  `MApi_GOP_InitByGOP`, services starting
+
+New frontier (post-auth failures, in boot order):
+
+1. `tvos main, Service_Instantiate() failed on 'MountNotifierService_Instantiate'`
+2. GOP ioctl error `[GOPIoctl] ERROR on cmd` during bootlogo setup
+3. repeating `[IIC] Write/Read slave ID 0x80 failed` — probably the DVFS
+   voltage regulator control bus (`SysDvfsCpuPowerInit` errors precede it);
+   no such device exists in the emulator
+4. steady-state alternates `waiting socket...` with the I2C errors
+
+Root causes still open from before: GE MMA/IOVA translation never learns
+mappings (vendor OP-TEE wire format undecoded; the kernel-overlap guard
+still does the protective work), UART input path not functional.
