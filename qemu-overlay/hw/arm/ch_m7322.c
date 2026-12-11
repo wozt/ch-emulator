@@ -1077,6 +1077,46 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
     uint8_t *regs = opaque;
     uint64_t value = ch_riu_state_read(opaque, offset, size);
 
+    /* GE command-queue status: before the first emulated GE command the
+     * status register reads zero, which fails MHal_GFLIP_IsTagIDBack's
+     * ">= 16 free entries in both queues" test and wedges the whole
+     * GFLIP ioctl path. The hardware reset state is idle/empty, so force
+     * both queue fields to 16 whenever they read back zero. GE_STAT is
+     * the u16 at byte CH_GE0_BASE(0x205000) + 0x1c in the RIU window. */
+    if (offset <= 0x20501d && offset + size > 0x20501c) {
+        uint16_t sv = 0;
+        int i;
+        for (i = 0; i < size && i < 8; i++) {
+            sv |= ((value >> (8 * i)) & 0xff) << (8 * (i - (int)(0x20501c - offset) > 0 ? 0 : 0));
+        }
+        /* simpler: recompute the u16 field directly from regs */
+        {
+            uint16_t cur = regs[0x20501c] | ((uint16_t)regs[0x20501d] << 8);
+            uint16_t fixed = cur;
+            if ((cur & (0x1f << 3)) < (16U << 3)) {
+                fixed = (fixed & ~(0x1f << 3)) | (16U << 3);
+            }
+            if ((cur & (0x1fU << 11)) < (16U << 11)) {
+                fixed = (fixed & ~(0x1fU << 11)) | (16U << 11);
+            }
+            if (fixed != cur) {
+                uint64_t mask = 0;
+                int b;
+                for (b = 0; b < size; b++) {
+                    hwaddr a = offset + b;
+                    if (a == 0x20501c) {
+                        value = (value & ~(0xffULL << (8 * b))) |
+                                ((uint64_t)(fixed & 0xff) << (8 * b));
+                    } else if (a == 0x20501d) {
+                        value = (value & ~(0xffULL << (8 * b))) |
+                                ((uint64_t)(fixed >> 8) << (8 * b));
+                    }
+                }
+                (void)mask;
+            }
+        }
+        (void)sv;
+    }
     /* IR fifo status: bit 9 (IR_FIFO_EMPTY) of the u32 at 0x7b58 is
      * generated from the software fifo state so driver init writes can
      * never strand a phantom key in it. */

@@ -309,8 +309,11 @@ static void ge_execute(uint8_t *regs, uint32_t base)
     } else if (prim == GE_PRIM_RECT) {
         ge_rectfill(regs, base);
     }
-    /* Synchronous completion: idle busy bit and free command queues. */
-    ge_w16(regs, base + GE_STAT, (8U << 11) | (16U << 3));
+    /* Synchronous completion: idle busy bit and free command queues.
+     * MHal_GFLIP_IsTagIDBack requires >= 16 free entries in BOTH the
+     * CMDQ1 (bits 7:3) and CMDQ2 (bits 15:11) fields before treating a
+     * flip tag as consumed. */
+    ge_w16(regs, base + GE_STAT, (16U << 11) | (16U << 3));
 }
 
 void ch_ge_write(uint8_t *regs, hwaddr offset, uint64_t value,
