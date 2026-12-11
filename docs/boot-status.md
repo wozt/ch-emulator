@@ -571,3 +571,16 @@ GTK remote control: tools/ch_remote.py - wide-strip button grid
 (power/numbers/volume/channel/navigation/colors) designed to sit below
 the emulator window. Scancodes use the mstar IRKEY table; if the CHiQ
 remote uses different scancodes they can be remapped in KEYS.
+
+## IR delivery validated end-to-end (2026-12-11)
+
+Injected keys are consumed by the guest driver: read of KEY_DATA returns
+the scancode in bits [15:8] (0x46 POWER, 0x07 MENU observed), the driver
+double-checks the fifo status and pops through REG_IR_FIFO_RD_PULSE.
+
+CRITICAL qemu lesson: qemu_irq_pulse is invisible in TCG mode - it
+asserts and deasserts within a single event-loop step, so the vcpu never
+observes the level and the interrupt is always lost. Interrupts must be
+level-held until the guest acknowledges (for IR: held while the fifo is
+non-empty, dropped when the driver pops). The same root cause explains
+why the pulsed GOP vsync never reaches the GFLIP handler either.

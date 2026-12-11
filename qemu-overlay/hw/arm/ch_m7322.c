@@ -598,7 +598,12 @@ static void ch_ir_poll_inject(uint8_t *regs)
             qemu_log_mask(LOG_UNIMP, "ch-ir: injected key 0x%02x\n",
                           key & 0xff);
             if (ch_ir_irq) {
-                qemu_irq_pulse(ch_ir_irq);
+                /* Level-held: qemu_irq_pulse asserts and deasserts in the
+                 * same event-loop step, so the vcpu never observes the
+                 * level and edge capture is unreliable in TCG. Holding
+                 * the line until the driver pops the fifo is safe: the
+                 * pop always follows the first handler run. */
+                qemu_set_irq(ch_ir_irq, 1);
             }
         }
     }
@@ -615,14 +620,6 @@ static void ch_m7322_kick_cb(void *opaque)
     ch_audio_shm_poll();
     ch_gop_vsync_tick(ch_riu_regs);
     ch_ir_poll_inject(ch_riu_regs);
-    /* Re-pulse the IR interrupt on every tick while a key waits in the
-     * fifo: a single pulse can be lost (edge capture races, mask timing)
-     * and a stuck level line would wedge the cpu if the wiring is wrong.
-     * Periodic pulses are safe either way and stop as soon as the driver
-     * pops the fifo. */
-    if (ch_ir_pending && ch_ir_irq) {
-        qemu_irq_pulse(ch_ir_irq);
-    }
     if (now >= ch_riu_heat_next_dump) {
         ch_riu_heat_dump();
         ch_riu_heat_next_dump = now + 5LL * 1000 * 1000 * 1000;
@@ -712,7 +709,13 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
     /* IR fifo read pulse: popping the fifo empties the one-entry
      * software fifo. */
     if (offset < CH_IR_RD_PULSE_HI + 1 && offset + size > CH_IR_RD_PULSE_LO) {
+        if (ch_ir_pending) {
+            qemu_log_mask(LOG_UNIMP, "ch-ir: fifo popped\n");
+        }
         ch_ir_pending = false;
+        if (ch_ir_irq) {
+            qemu_set_irq(ch_ir_irq, 0);
+        }
     }
     ch_riu_state_write(opaque, offset, value, size);
     /* GOP_INT writes: masking VS0 (bit0 set) acknowledges the emulated
