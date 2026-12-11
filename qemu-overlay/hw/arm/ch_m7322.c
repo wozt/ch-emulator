@@ -615,6 +615,14 @@ static void ch_m7322_kick_cb(void *opaque)
     ch_audio_shm_poll();
     ch_gop_vsync_tick(ch_riu_regs);
     ch_ir_poll_inject(ch_riu_regs);
+    /* Re-pulse the IR interrupt on every tick while a key waits in the
+     * fifo: a single pulse can be lost (edge capture races, mask timing)
+     * and a stuck level line would wedge the cpu if the wiring is wrong.
+     * Periodic pulses are safe either way and stop as soon as the driver
+     * pops the fifo. */
+    if (ch_ir_pending && ch_ir_irq) {
+        qemu_irq_pulse(ch_ir_irq);
+    }
     if (now >= ch_riu_heat_next_dump) {
         ch_riu_heat_dump();
         ch_riu_heat_next_dump = now + 5LL * 1000 * 1000 * 1000;
@@ -690,6 +698,16 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         qemu_log_mask(LOG_UNIMP, "ch-str: write offset=0x%" HWADDR_PRIx
                       " size=%u value=0x%llx\n", offset, size,
                       (unsigned long long)value);
+    }
+    if (offset >= 0x7a00 && offset < 0x7c00) {
+        static uint64_t ir_writes;
+        ir_writes++;
+        if (ir_writes <= 40 || !(ir_writes & (ir_writes - 1))) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-ir: write offset=0x%" HWADDR_PRIx
+                          " size=%u value=0x%" PRIx64 " n=%" PRIu64 "\n",
+                          offset, size, (uint64_t)value, ir_writes);
+        }
     }
     /* IR fifo read pulse: popping the fifo empties the one-entry
      * software fifo. */
@@ -1117,15 +1135,28 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
         }
         (void)sv;
     }
-    /* IR fifo status: bit 9 (IR_FIFO_EMPTY) of the u32 at 0x7b58 is
-     * generated from the software fifo state so driver init writes can
-     * never strand a phantom key in it. */
-    if (offset < CH_IR_STATUS_HI + 1 && offset + size > CH_IR_STATUS_LO) {
-        int bitpos = CH_IR_FIFO_EMPTY_BIT - 8 * (int)(CH_IR_STATUS_LO - (int)offset);
-        if (!ch_ir_pending && bitpos >= 0 && bitpos < size * 8) {
-            value |= 1ULL << bitpos;
-        } else if (ch_ir_pending && bitpos >= 0 && bitpos < size * 8) {
-            value &= ~(1ULL << bitpos);
+    if (offset >= 0x7a00 && offset < 0x7c00) {
+        static uint64_t ir_reads;
+        ir_reads++;
+        if (ir_reads <= 40 || !(ir_reads & (ir_reads - 1))) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-ir: read offset=0x%" HWADDR_PRIx
+                          " size=%u value=0x%" PRIx64 " n=%" PRIu64 "\n",
+                          offset, size, value, ir_reads);
+        }
+    }
+    /* IR fifo status: the driver probes individual byte lanes (status
+     * lane 0x7b59 carries IR_RPT_FLAG in bit0 and IR_FIFO_EMPTY in bit1).
+     * Generate the empty bit lane-wise so any access size observes it;
+     * without this the fifo reads permanently non-empty and the driver
+     * storms phantom keys through ClearFIFO. */
+    if (offset <= 0x7b59 && offset + size > 0x7b59) {
+        int lane = 0x7b59 - (int)offset;
+        uint64_t mask = 0x02ULL << (8 * lane);
+        if (ch_ir_pending) {
+            value &= ~mask;
+        } else {
+            value |= mask;
         }
     }
 
@@ -1558,7 +1589,7 @@ static void ch_m7322_start(MachineState *ms)
     sysbus_mmio_map(bus, 1, 0x16002000ULL);
     ch_fcie_irq = qdev_get_gpio_in(gic, CH_FCIE_GIC_INPUT);
     ch_gop_irq = qdev_get_gpio_in(gic, 52 - GIC_INTERNAL);
-    ch_ir_irq = qdev_get_gpio_in(gic, 66 - GIC_INTERNAL);
+    ch_ir_irq = qdev_get_gpio_in(gic, 130 - GIC_INTERNAL);
     ch_sdio_irq = qdev_get_gpio_in(gic, CH_SDIO_GIC_INPUT);
 
     /* The M7322 kernel still probes a legacy ARM SCU-compatible block at

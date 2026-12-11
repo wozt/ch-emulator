@@ -479,7 +479,7 @@ index 422445a..51e418c 100644
          return;
      }
 diff --git a/ui/gtk.c b/ui/gtk.c
-index bf9d3dd..9641c84 100644
+index bf9d3dd..26dab9d 100644
 --- a/ui/gtk.c
 +++ b/ui/gtk.c
 @@ -31,6 +31,8 @@
@@ -582,7 +582,20 @@ index bf9d3dd..9641c84 100644
  static void gd_create_menus(GtkDisplayState *s, DisplayOptions *opts)
  {
      GtkSettings *settings;
-@@ -2445,6 +2531,7 @@ static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
+@@ -2407,6 +2493,12 @@ static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
+     s->menu_bar = gtk_menu_bar_new();
+ 
+     s->free_scale = FALSE;
++    if (getenv("CH_REMOTE_UI")) {
++        /* The IR remote strip makes the fixed-size geometry hints awkward:
++         * the strip is wider than the small initial surface and the window
++         * ends up locked. Free scaling keeps it resizable. */
++        s->free_scale = TRUE;
++    }
+ 
+     /* Mostly LC_MESSAGES only. See early_gtk_display_init() for details. For
+      * LC_CTYPE, we need to make sure that non-ASCII characters are considered
+@@ -2445,6 +2537,7 @@ static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
  
      gtk_box_pack_start(GTK_BOX(s->vbox), s->menu_bar, FALSE, TRUE, 0);
      gtk_box_pack_start(GTK_BOX(s->vbox), s->notebook, TRUE, TRUE, 0);
