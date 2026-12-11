@@ -379,6 +379,23 @@ Root causes still open from before: GE MMA/IOVA translation never learns
 mappings (vendor OP-TEE wire format undecoded; the kernel-overlap guard
 still does the protective work), UART input path not functional.
 
+## Update 2026-12-11 (2) — clock warp FIXED: cntfrq=12 MHz
+
+The ~5x guest-clock warp is root-caused and fixed. QEMU defaults the ARM
+architected timer to 62.5 MHz (GTIMER_BACKCOMPAT_HZ) while the M7322
+vendor kernel timekeeps against the hardware 12 MHz frequency; the ratio
+62.5/12 = 5.208 exactly matches the measured warp (5.9 guest seconds in
+1.1 wall seconds on a busy boot window -- a pure frequency mismatch, not
+idle fast-forward, since busy phases showed the same ratio). Scaling the
+A9 gtimer conversion as an experiment had zero effect, proving the
+legacy a9gtimer block is not the kernel timekeeping source.
+
+Fix: `cntfrq=12000000` is set on the cpus in `ch_cpu_ram_at`; measured
+post-fix ratio is 1.02. Consequences: userspace timeouts now expire at
+correct times (chicken's TimerManager connect retry loop was the visible
+victim), and the IR-phase stall dynamics change since msleep-based
+delays are no longer compressed.
+
 ## Update 2026-12-11 — userspace reached; IR-phase stall analyzed; audio panic frontier
 
 The boot is **not stuck** after `[IR_DEBUG] mstar_ir_balance_file_clean`:
