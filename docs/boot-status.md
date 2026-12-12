@@ -1056,3 +1056,54 @@ WiFi MAC implementation. The wireless driver now reaches
 `nicpmWakeUpWiFi()` but rejects the chip id because the WiFi-facing register
 map (`TOP_HCR`/`TOP_HVR` at `0x800210xx`, not the Bluetooth bootstrap register
 at `0x80000008`) is not modeled yet.
+
+## 2026-12-12 — MT7668 WiFi INIT probe succeeds; EP0 regression root-caused to EHCI DMA mapping
+
+The MT7668 device facade now implements the small INIT command/event protocol
+used by `wlan_mt7668_usb` during firmware download. Bulk endpoint `0x08`
+accepts deterministic firmware-download packets, the model acknowledges
+download/start/patch-semaphore commands, answers INIT register accesses, and
+returns events on interrupt endpoint `0x85` using the stock 24-byte
+`INIT_HIF_RX_HEADER_T` plus USB DWORD/CSO padding. The facade also exposes
+the WiFi-facing identity/reset registers: chip id `0x7668` at `0x80021008`,
+MT7668 E2 revision data at `0x80021000/0x80021004`, and
+`WIFI_RGU_SW_SYNC0`/`WIFI_FUNC_INIT_DONE` at `0x81021250` after the vendor
+power-on request.
+
+The post-download endpoint-0 stall was not a WiFi protocol problem and not
+primarily an async-scheduler fairness problem. The custom EHCI DMA window was
+implemented as an I/O memory region. QEMU therefore mapped every USB packet
+through bounce buffers, whose default total budget is only 4 KiB. WiFi RX
+bulk/interrupt qTDs that NAK remain active and keep their packet mappings
+alive; after the driver enabled those endpoints, the first large RX packet
+consumed the whole budget and a later `usb_packet_map()` failed. QEMU's EHCI
+core treats that as a processing error and performs an internal host-controller
+reset. This reset clears `ASYNCLISTADDR` and `PERIODICLISTBASE` without
+telling the guest. Linux keeps `USBCMD.RUN/ASE/PSE` set, never rewrites the
+list bases, and endpoint 0 then times out (`usb_control_msg() status: -110`),
+which made the subsequent Bluetooth probe read chip id `ffffffff`.
+
+The durable fix is to expose the zero-based MIU0 RAM view as a direct alias
+of `ms->ram`, not as an I/O region. The alias is deliberately one byte
+shorter than the backing RAM: when an alias covers its entire target, QEMU's
+FlatView sharing optimization uses the target itself as the root and wrongly
+re-exposes the CPU physical base (`0x20000000`) in the DMA address space.
+The shortened alias prevents that sharing while preserving the correct
+zero-based MStar bus mapping for all practical DMA buffers.
+
+Validation on `/tmp/emmc-debug.img` with a single QEMU instance showed:
+
+- no QEMU EHCI `processing error` or packet-map failure;
+- zero `usb_control_msg() status: -110` occurrences;
+- `wlanProbe: probe success` after the N9/CR4 firmware-download exchange;
+- `btmtk_usb_cap_init: chip id = 7668` and `This is MT7668 E2 chip`;
+- `btmtk_usb_load_rom_patch_7668: no need to load rom patch`;
+- `PROBE(3) -> WORKING(4)` and `btmtk_usb_probe: end`;
+- the stock Bluetooth initialization loads `uinput.ko` afterwards.
+
+This completes the stock probe/initialization chain for both sides of the
+combo dongle. It is still not a wireless data-path implementation: runtime
+WiFi TX frames are NAKed rather than consumed indefinitely, no real RX
+packets are generated, and Bluetooth ACL/SCO traffic is discarded. WiFi
+association, Bluetooth pairing, and remote-control transport over BT remain
+future protocol work.

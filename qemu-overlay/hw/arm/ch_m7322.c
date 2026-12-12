@@ -77,7 +77,29 @@ static QEMUTimer *ch_m7322_kick_timer;
 #define CH_MT7668_INTR_QUEUE_LEN 8
 #define CH_MT7668_INTR_EVENT_MAX 64
 #define CH_MT7668_CTRL_EVENT_MAX 128
+#define CH_MT7668_WIFI_QUEUE_LEN 16
+#define CH_MT7668_WIFI_EVENT_MAX 80
 #define CH_MT7668_REG_COUNT 32
+#define WIFI_FUNC_INIT_DONE (1u << 0)
+#define WIFI_FUNC_N9_DONE (1u << 1)
+#define WIFI_FUNC_CR4_READY (1u << 2)
+
+#define MT7668_INIT_CMD_DOWNLOAD_CONFIG 1
+#define MT7668_INIT_CMD_WIFI_START 2
+#define MT7668_INIT_CMD_ACCESS_REG 3
+#define MT7668_INIT_CMD_QUERY_PENDING_ERROR 4
+#define MT7668_INIT_CMD_PATCH_START 5
+#define MT7668_INIT_CMD_PATCH_WRITE 6
+#define MT7668_INIT_CMD_PATCH_FINISH 7
+#define MT7668_INIT_CMD_PATCH_SEMAPHORE_CONTROL 0x10
+#define MT7668_INIT_CMD_DECOMPRESSED_WIFI_START 0xff
+
+#define MT7668_INIT_EVENT_CMD_RESULT 1
+#define MT7668_INIT_EVENT_ACCESS_REG 2
+#define MT7668_INIT_EVENT_PENDING_ERROR 3
+#define MT7668_INIT_EVENT_PATCH_SEMA_CTRL 4
+#define MT7668_PATCH_STATUS_NO_NEED_TO_PATCH 1
+#define MT7668_START_WORKING_PDA_OPTION (1u << 2)
 
 typedef struct ChMt7668State {
     USBDevice dev;
@@ -87,7 +109,13 @@ typedef struct ChMt7668State {
     uint8_t intr_len[CH_MT7668_INTR_QUEUE_LEN];
     unsigned intr_head;
     unsigned intr_count;
+    uint8_t wifi_queue[CH_MT7668_WIFI_QUEUE_LEN][CH_MT7668_WIFI_EVENT_MAX];
+    uint8_t wifi_len[CH_MT7668_WIFI_QUEUE_LEN];
+    unsigned wifi_head;
+    unsigned wifi_count;
     bool bt_powered;
+    bool wifi_powered;
+    uint32_t wifi_ready_bits;
     struct {
         uint32_t addr;
         uint32_t value;
@@ -243,20 +271,56 @@ static const USBDesc ch_mt7668_desc = {
     .str  = ch_mt7668_strings,
 };
 
+static bool ch_mt7668_trace_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0) {
+        enabled = getenv("CH_USB_MT_TRACE") != NULL;
+    }
+    return enabled != 0;
+}
+
 static uint32_t ch_mt7668_reg_read(ChMt7668State *s, uint32_t addr)
 {
-    if (addr == 0x80000008) {
+    uint32_t v;
+
+    if (addr == 0x80000008 || addr == 0x80021008) {
         return 0x7668;
     }
     if (addr == 0x80000004) {
         return 0x8b01;
     }
+    /* MT7668 E2 hardware revision, matching the Bluetooth firmware version
+     * reported above. */
+    if (addr == 0x80021000) {
+        return 0x0b10;
+    }
+    /* MT7668 E2 ROM/factory firmware revision. Together with TOP_HVR this
+     * selects Eco version E2 in the stock wireless driver. */
+    if (addr == 0x80021004) {
+        return 1;
+    }
+    /* WIFI_RGU_SW_SYNC0. BIT(0) is WIFI_FUNC_INIT_DONE for MT7668. */
+    if (addr == 0x81021250) {
+        return s->wifi_powered ?
+            (WIFI_FUNC_INIT_DONE | s->wifi_ready_bits) : 0;
+    }
     for (unsigned i = 0; i < CH_MT7668_REG_COUNT; i++) {
         if (s->regs[i].addr == addr) {
-            return s->regs[i].value;
+            v = s->regs[i].value;
+            goto out;
         }
     }
-    return 0;
+    v = 0;
+out:
+    if (ch_mt7668_trace_enabled() &&
+            ((addr & 0xffff0000) == 0x80020000 ||
+             (addr & 0xffff0000) == 0x81020000 ||
+             (addr & 0xffff0000) == 0x50020000)) {
+        qemu_log_mask(LOG_UNIMP, "usb-mt7668: reg read %08x -> %08x\n", addr, v);
+    }
+    return v;
 }
 
 static void ch_mt7668_reg_write(ChMt7668State *s, uint32_t addr, uint32_t value)
@@ -271,6 +335,12 @@ static void ch_mt7668_reg_write(ChMt7668State *s, uint32_t addr, uint32_t value)
     }
     s->regs[slot].addr = addr;
     s->regs[slot].value = value;
+    if (ch_mt7668_trace_enabled() &&
+            ((addr & 0xffff0000) == 0x80020000 ||
+             (addr & 0xffff0000) == 0x81020000 ||
+             (addr & 0xffff0000) == 0x50020000)) {
+        qemu_log_mask(LOG_UNIMP, "usb-mt7668: reg write %08x = %08x\n", addr, value);
+    }
 }
 
 static void ch_mt7668_set_ctrl_event(ChMt7668State *s,
@@ -331,7 +401,7 @@ static void ch_mt7668_handle_wmt(ChMt7668State *s,
         return;
     }
 
-    if (getenv("CH_USB_MT_TRACE")) {
+    if (ch_mt7668_trace_enabled()) {
         qemu_log_mask(LOG_UNIMP, "usb-mt7668: unhandled WMT command");
         for (unsigned i = 0; i < len; i++) {
             qemu_log_mask(LOG_UNIMP, " %02x", cmd[i]);
@@ -356,6 +426,155 @@ static void ch_mt7668_handle_hci(ChMt7668State *s,
     ch_mt7668_queue_intr(s, event, sizeof(event));
 }
 
+static uint16_t ch_mt7668_le16(const uint8_t *p)
+{
+    return p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t ch_mt7668_le32(const uint8_t *p)
+{
+    return p[0] | ((uint32_t)p[1] << 8) |
+        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void ch_mt7668_put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = v & 0xff;
+    p[1] = v >> 8;
+}
+
+static void ch_mt7668_put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = v & 0xff;
+    p[1] = (v >> 8) & 0xff;
+    p[2] = (v >> 16) & 0xff;
+    p[3] = v >> 24;
+}
+
+static void ch_mt7668_queue_wifi_event(ChMt7668State *s,
+                                       uint8_t event_id, uint8_t seq,
+                                       const uint8_t *payload,
+                                       unsigned payload_len)
+{
+    uint8_t event[CH_MT7668_WIFI_EVENT_MAX] = { 0 };
+    unsigned event_len = 24 + payload_len;
+    unsigned usb_len;
+    unsigned slot;
+
+    /* INIT_HIF_RX_HEADER_T is 24 bytes. USB packets additionally carry a
+     * four-byte trailing CSO/padding word after DWORD alignment. */
+    usb_len = ((event_len + 3) & ~3u) + 4;
+    if (usb_len > sizeof(event) ||
+            s->wifi_count == CH_MT7668_WIFI_QUEUE_LEN) {
+        return;
+    }
+
+    ch_mt7668_put_le16(event + 16, event_len);
+    ch_mt7668_put_le16(event + 18, 0xe000);
+    event[20] = event_id;
+    event[21] = seq;
+    if (payload_len) {
+        memcpy(event + 24, payload, payload_len);
+    }
+
+    slot = (s->wifi_head + s->wifi_count) % CH_MT7668_WIFI_QUEUE_LEN;
+    memcpy(s->wifi_queue[slot], event, usb_len);
+    s->wifi_len[slot] = usb_len;
+    s->wifi_count++;
+}
+
+static void ch_mt7668_queue_init_result(ChMt7668State *s, uint8_t seq)
+{
+    uint8_t payload[4] = { 0 };
+
+    ch_mt7668_queue_wifi_event(s, MT7668_INIT_EVENT_CMD_RESULT,
+                               seq, payload, sizeof(payload));
+}
+
+/* Respond to the small INIT command set used by wlan_mt7668_usb during ROM
+ * firmware download. This is a deterministic firmware-download facade: it
+ * accepts image blocks, acknowledges command completion, and answers the
+ * few register/semaphore queries needed for the stock driver probe. */
+static void ch_mt7668_handle_wifi_init_cmd(ChMt7668State *s,
+                                           const uint8_t *buf,
+                                           unsigned len)
+{
+    uint8_t cid, seq;
+
+    if (len < 64 || ch_mt7668_le16(buf + 2) != 0x8000) {
+        return;
+    }
+
+    cid = buf[36];
+    seq = buf[39];
+
+    if (ch_mt7668_trace_enabled()) {
+        qemu_log_mask(LOG_UNIMP,
+                      "usb-mt7668: wifi init cmd cid=%02x seq=%02x len=%u\n",
+                      cid, seq, len);
+    }
+
+    switch (cid) {
+    case MT7668_INIT_CMD_ACCESS_REG:
+        if (len >= 76) {
+            uint8_t set_query = buf[64];
+            uint32_t addr = ch_mt7668_le32(buf + 68);
+            uint32_t value = ch_mt7668_le32(buf + 72);
+
+            if (set_query == 0) {
+                uint8_t payload[8];
+
+                value = ch_mt7668_reg_read(s, addr);
+                ch_mt7668_put_le32(payload, addr);
+                ch_mt7668_put_le32(payload + 4, value);
+                ch_mt7668_queue_wifi_event(s, MT7668_INIT_EVENT_ACCESS_REG,
+                                           seq, payload, sizeof(payload));
+            } else {
+                ch_mt7668_reg_write(s, addr, value);
+                ch_mt7668_queue_init_result(s, seq);
+            }
+            return;
+        }
+        break;
+    case MT7668_INIT_CMD_WIFI_START:
+    case MT7668_INIT_CMD_DECOMPRESSED_WIFI_START:
+        if (len >= 72) {
+            uint32_t override = ch_mt7668_le32(buf + 64);
+
+            if (override & MT7668_START_WORKING_PDA_OPTION) {
+                s->wifi_ready_bits |= WIFI_FUNC_CR4_READY;
+            } else {
+                s->wifi_ready_bits |= WIFI_FUNC_N9_DONE;
+            }
+        }
+        ch_mt7668_queue_init_result(s, seq);
+        return;
+    case MT7668_INIT_CMD_DOWNLOAD_CONFIG:
+    case MT7668_INIT_CMD_PATCH_START:
+    case MT7668_INIT_CMD_PATCH_WRITE:
+    case MT7668_INIT_CMD_PATCH_FINISH:
+        ch_mt7668_queue_init_result(s, seq);
+        return;
+    case MT7668_INIT_CMD_QUERY_PENDING_ERROR:
+        ch_mt7668_queue_wifi_event(s, MT7668_INIT_EVENT_PENDING_ERROR,
+                                   seq, (uint8_t[4]) { 0 }, 4);
+        return;
+    case MT7668_INIT_CMD_PATCH_SEMAPHORE_CONTROL: {
+        uint8_t payload[4] = { MT7668_PATCH_STATUS_NO_NEED_TO_PATCH, 0, 0, 0 };
+
+        ch_mt7668_queue_wifi_event(s, MT7668_INIT_EVENT_PATCH_SEMA_CTRL,
+                                   seq, payload, sizeof(payload));
+        return;
+    }
+    default:
+        if (ch_mt7668_trace_enabled()) {
+            qemu_log_mask(LOG_UNIMP,
+                          "usb-mt7668: unknown wifi init cmd %02x\n", cid);
+        }
+        return;
+    }
+}
+
 static void ch_mt7668_handle_control(USBDevice *dev, USBPacket *p,
                                      int request, int value, int index,
                                      int length, uint8_t *data)
@@ -363,6 +582,12 @@ static void ch_mt7668_handle_control(USBDevice *dev, USBPacket *p,
     ChMt7668State *s = USB_MT7668(dev);
     uint32_t addr = ((uint32_t)value << 16) | index;
     uint32_t v;
+
+    if (ch_mt7668_trace_enabled()) {
+        qemu_log_mask(LOG_UNIMP,
+                      "usb-mt7668: ctrl enter req=%04x value=%04x index=%04x len=%d\n",
+                      request, value, index, length);
+    }
 
     if (usb_desc_handle_control(dev, p, request, value, index,
                                 length, data) >= 0) {
@@ -394,9 +619,15 @@ static void ch_mt7668_handle_control(USBDevice *dev, USBPacket *p,
         p->actual_length = 4;
         return;
     }
+    if (request == (VendorDeviceOutRequest | 0x04)) {
+        /* VND_REQ_POWER_ON_WIFI: wValue=0 powers WiFi on, wValue=1 performs
+         * a chip reset. In this facade the reset is instantly complete. */
+        s->wifi_powered = true;
+        return;
+    }
+
     if (request == (VendorDeviceOutRequest | 0x02) ||
             request == (VendorDeviceOutRequest | 0x42) ||
-            request == (VendorDeviceOutRequest | 0x04) ||
             request == (VendorDeviceOutRequest | 0x91)) {
         return;
     }
@@ -429,12 +660,42 @@ static void ch_mt7668_handle_control(USBDevice *dev, USBPacket *p,
         return;
     }
 
-    if (getenv("CH_USB_MT_TRACE")) {
+    if (ch_mt7668_trace_enabled()) {
         qemu_log_mask(LOG_UNIMP,
                       "usb-mt7668: unhandled control req=0x%x value=0x%x index=0x%x len=%d\n",
                       request, value, index, length);
     }
-    p->status = USB_RET_STALL;
+
+    /* The real combo controller treats most vendor/class traffic as an
+     * acknowledged command/result transport even when the high-level WiFi
+     * firmware feature is absent. Returning success with zeroed data keeps
+     * endpoint 0 usable for the concurrent Bluetooth probe; a STALL wedges
+     * later vendor register accesses in the stock driver. */
+    if ((request & (USB_DIR_IN << 8)) && length > 0) {
+        memset(data, 0, length);
+        p->actual_length = length;
+    }
+}
+
+static void ch_mt7668_peek_packet(USBPacket *p, uint8_t *buf, size_t len)
+{
+    QEMUIOVector *iov = p->combined ? &p->combined->iov : &p->iov;
+
+    if (len > iov->size) {
+        len = iov->size;
+    }
+    iov_to_buf(iov->iov, iov->niov, 0, buf, len);
+}
+
+static bool ch_mt7668_is_fw_download_packet(const uint8_t *head, size_t len)
+{
+    uint16_t pq;
+
+    if (len < 4) {
+        return false;
+    }
+    pq = ch_mt7668_le16(head + 2);
+    return pq == 0x8000 || pq == 0xf800;
 }
 
 static void ch_mt7668_handle_data(USBDevice *dev, USBPacket *p)
@@ -443,14 +704,51 @@ static void ch_mt7668_handle_data(USBDevice *dev, USBPacket *p)
     uint8_t ep = p->ep->nr;
 
     if (p->pid == USB_TOKEN_OUT) {
-        /* Firmware/ACL/WiFi transmit payloads are accepted and discarded by
-         * this facade. Consuming them avoids spurious probe stalls. */
-        usb_packet_skip(p, p->iov.size);
+        size_t plen = usb_packet_size(p);
+
+        if (ep == 8) {
+            uint8_t head[96];
+            size_t head_len = plen < sizeof(head) ? plen : sizeof(head);
+
+            /* Firmware-download commands are deterministic and consumed.
+             * Runtime TX packets are not implemented; NAK them instead of
+             * accepting an infinite stream instantly. Besides being closer
+             * to FIFO backpressure on the real controller, this prevents
+             * the emulated asynchronous schedule from starving endpoint 0. */
+            ch_mt7668_peek_packet(p, head, head_len);
+            if (!ch_mt7668_is_fw_download_packet(head, head_len)) {
+                p->status = USB_RET_NAK;
+                return;
+            }
+            usb_packet_copy(p, head, head_len);
+            if (plen > head_len) {
+                usb_packet_skip(p, plen - head_len);
+            }
+            ch_mt7668_handle_wifi_init_cmd(s, head, head_len);
+        } else {
+            /* Bluetooth ACL/SCO traffic is accepted and discarded by this
+             * facade. Consuming it avoids spurious probe stalls. */
+            usb_packet_skip(p, plen);
+        }
         return;
     }
 
     if (p->pid != USB_TOKEN_IN) {
         p->status = USB_RET_STALL;
+        return;
+    }
+
+    if (ep == 5 && s->wifi_count) {
+        unsigned len = s->wifi_len[s->wifi_head];
+
+        if (len > p->iov.size) {
+            len = p->iov.size;
+        }
+        usb_packet_copy(p, s->wifi_queue[s->wifi_head], len);
+        if (len == s->wifi_len[s->wifi_head]) {
+            s->wifi_head = (s->wifi_head + 1) % CH_MT7668_WIFI_QUEUE_LEN;
+            s->wifi_count--;
+        }
         return;
     }
 
@@ -1309,33 +1607,15 @@ static uint32_t ch_ehci_read32(const uint8_t *regs, hwaddr p)
            ((ch_le32(regs + p + 4) & 0xffff) << 16);
 }
 
-static uint64_t ch_ehci_dma_read(void *opaque, hwaddr addr, unsigned size)
+static bool ch_ehci_op_trace_enabled(void)
 {
-    uint64_t value = 0;
+    static int enabled = -1;
 
-    /* The MStar USB engine presents MIU0 bus addresses. Convert them back
-     * to CPU physical addresses by adding the DRAM base. */
-    address_space_rw(&address_space_memory, addr + 0x20000000ULL,
-                     MEMTXATTRS_UNSPECIFIED, (uint8_t *)&value, size, false);
-    return value;
+    if (enabled < 0) {
+        enabled = getenv("CH_EHCI_OP_TRACE") != NULL;
+    }
+    return enabled != 0;
 }
-
-static void ch_ehci_dma_write(void *opaque, hwaddr addr, uint64_t value,
-                              unsigned size)
-{
-    address_space_rw(&address_space_memory, addr + 0x20000000ULL,
-                     MEMTXATTRS_UNSPECIFIED, (uint8_t *)&value, size, true);
-}
-
-static const MemoryRegionOps ch_ehci_dma_ops = {
-    .read = ch_ehci_dma_read,
-    .write = ch_ehci_dma_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .impl = {
-        .min_access_size = 1,
-        .max_access_size = 8,
-    },
-};
 
 /* Translate one physical half-register access in the MStar spread layout.
  * The vendor accessor performs one 32-bit access at doubled logical offset
@@ -1427,12 +1707,18 @@ static uint32_t ch_ehci_logical_read(int idx, uint32_t logical,
     hwaddr addr;
     uint64_t qv = 0;
     uint32_t v;
+    bool op_trace = ch_ehci_op_trace_enabled();
 
     if (ch_ehci_qemu_region(ch_ehci_states[idx], logical, &mr, &addr)) {
         if (memory_region_dispatch_read(mr, addr, &qv,
                                         size_memop(4) | MO_LE,
                                         MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
             qv = 0;
+        }
+        if (op_trace && logical >= 0x10 && logical <= 0x30) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-ehci-op: read uhc%d logical=0x%x value=%08x\n",
+                          idx, logical, (unsigned)qv);
         }
         return (uint32_t)qv;
     }
@@ -1462,6 +1748,11 @@ static void ch_ehci_logical_write(int idx, uint32_t logical,
     hwaddr addr;
 
     if (ch_ehci_qemu_region(ch_ehci_states[idx], logical, &mr, &addr)) {
+        if (ch_ehci_op_trace_enabled() && logical >= 0x10 && logical <= 0x30) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-ehci-op: write uhc%d logical=0x%x value=%08x\n",
+                          idx, logical, nv);
+        }
         memory_region_dispatch_write(mr, addr, nv, size_memop(4) | MO_LE,
                                      MEMTXATTRS_UNSPECIFIED);
         return;
@@ -2991,8 +3282,13 @@ static void ch_m7322_start(MachineState *ms)
     AddressSpace *ehci_dma_as = g_new0(AddressSpace, 1);
     memory_region_init(ehci_dma_root, OBJECT(ms), "ch-ehci-dma-root",
                        ms->ram_size);
-    memory_region_init_io(ehci_dma_miu0, OBJECT(ms), &ch_ehci_dma_ops,
-                          NULL, "ch-ehci-dma-miu0", ms->ram_size);
+    /* Keep the alias one byte shorter than the backing RAM. When an alias
+     * covers its entire target, QEMU's FlatView sharing optimization uses
+     * the target itself as the root and re-exposes the CPU physical base
+     * (0x20000000) in this supposedly zero-based DMA space. The byte is
+     * outside every useful DMA buffer and prevents that incorrect sharing. */
+    memory_region_init_alias(ehci_dma_miu0, OBJECT(ms), "ch-ehci-dma-miu0",
+                             ms->ram, 0, ms->ram_size - 1);
     memory_region_add_subregion(ehci_dma_root, 0, ehci_dma_miu0);
     address_space_init(ehci_dma_as, ehci_dma_root, "ch-ehci-dma");
     /* The M7322 boots as a cluster: CPU0 runs the secure monitor
