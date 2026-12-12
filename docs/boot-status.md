@@ -811,3 +811,38 @@ the TAR/TCR TX path, RX descriptor delivery, delayed RX interrupts, QEMU
 slirp integration, and SSH reachability. Remaining practical issue: the
 boot still takes many host minutes under TCG before userspace is ready,
 so iterative validation remains slow.
+
+## 2026-12-12 — ten-minute eMMC delay explained and fixed
+
+The apparent post-`CMD6` eMMC stall was ultimately neither an FCIE hardware
+completion bug nor the `PfModeSem` sharing path. The decisive clue was the
+almost exact ten-minute delay between the `EXT_CSD_HS_TIMING` switch
+(`CMD6`, byte 185) and the following Linux status/data commands.
+
+Linux selects high-speed mode with `mmc_select_hs()` → `mmc_switch(...,
+send_status=false)`. Because this host driver does not implement
+`card_busy()`, `__mmc_switch()` cannot poll DAT0 after an unblocking CMD6;
+it instead performs `mmc_delay(timeout_ms)`. The timeout comes from
+`EXT_CSD[GENERIC_CMD6_TIME]` (byte 248, in 10 ms units) for eMMC revision
+6 or newer. The synthetic card reported revision 7 but left byte 248 at
+zero, so Linux treated the timeout as unspecified and applied its generic
+fallback `MMC_OPS_TIMEOUT_MS`, exactly ten minutes. This fully explains the
+former delay and why ordinary block I/O resumed afterwards.
+
+The model now reports a realistic nonzero generic CMD6 completion time:
+`EXT_CSD[248] = 10` (100 ms). No guest driver patch or semaphore bypass is
+used; the experimental `CH_EMMC_ALWAYS_ACTIVE` probe remains removed.
+
+Validation on `/tmp/emmc-debug.img`:
+
+- `mmc0: new high speed MMC card` at guest time about 1.21 s;
+- all 21 partitions are enumerated immediately;
+- root filesystem `/dev/mmcblk0p12` is mounted at guest time about 1.89 s;
+- `dropbear starting` appears about six host seconds after QEMU launch in
+  this instrumented test configuration;
+- key-authenticated SSH over slirp succeeds and executes commands in the
+  guest (`SSH_FAST_OK`), with `eth0` still configured as `10.0.2.15/8`.
+
+This supersedes the earlier statements that the long delay was primarily
+ordinary block-I/O volume or generic TCG slowness. TCG remains slow, but
+the dominant ten-minute pause was the missing EXT_CSD timing byte.

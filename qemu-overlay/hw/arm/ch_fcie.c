@@ -390,6 +390,10 @@ static void ch_ext_reset(void)
     memset(ch_ext_csd, 0, sizeof(ch_ext_csd));
     ch_ext_csd[192] = 7; /* EXT_CSD revision 7 (MMC 5.0) */
     ch_ext_csd[196] = 3; /* 26/52 MHz */
+    /* GENERIC_CMD6_TIME is in 10 ms units. Leaving it zero makes Linux
+     * treat unblocking CMD6 switches as unspecified and sleep for its
+     * 10-minute MMC_OPS_TIMEOUT_MS fallback after EXT_CSD_HS_TIMING. */
+    ch_ext_csd[248] = 10; /* 100 ms generic CMD6 completion time */
     uint32_t sectors = ch_emmc_sectors[0] ? ch_emmc_sectors[0] : 0x800000;
     unsigned i;
     for (i = 0; i < 4; i++) {
