@@ -718,8 +718,9 @@ void ch_fcie_command(uint8_t *regs)
                    regs[CH_FCIE_FIFO + 8];
     uint16_t ctrl = ch_fcie_reg(regs, CH_FCIE_CTRL);
     regs[CH_FCIE_CTRL] &= ~0x40;
-    qemu_log_mask(LOG_UNIMP, "ch-fcie: job CMD%u ctrl=0x%04x mode=0x%04x state=%u\n",
-                  cmd, ctrl, ch_fcie_reg(regs, 0x22262c), ch_emmc_state);
+    qemu_log_mask(LOG_UNIMP, "ch-fcie: job CMD%u ctrl=0x%04x mode=0x%04x state=%u host_ms=%" PRId64 "\n",
+                  cmd, ctrl, ch_fcie_reg(regs, 0x22262c), ch_emmc_state,
+                  qemu_clock_get_ms(QEMU_CLOCK_HOST));
     /* Write data phase: DAT_EN|DAT_DIR_W job following a CMD24/25
      * command (RPMB request frame or user-area payload). No command
      * index is involved; the FIFO still holds the write command. */
