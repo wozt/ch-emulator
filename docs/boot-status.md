@@ -1107,3 +1107,47 @@ WiFi TX frames are NAKed rather than consumed indefinitely, no real RX
 packets are generated, and Bluetooth ACL/SCO traffic is discarded. WiFi
 association, Bluetooth pairing, and remote-control transport over BT remain
 future protocol work.
+
+## 2026-12-12 — Stock `/dev/stpbt` HCI transport validated end to endpoint 1
+
+The MT7668 facade now contains a small standard HCI command responder rather
+than a one-size-fits-all success event. Class-specific control-OUT transfers
+carry HCI commands exactly as the stock `btmtk_usb` transport expects. The
+model answers the common Bluedroid initialization commands with correctly
+shaped Command Complete events: reset, local version/commands/features,
+classic and LE buffer sizes, BD_ADDR, local name, scan/page inquiry state,
+class of device, current IAC, LE supported states/features, random numbers,
+data lengths, resolving/filter-list sizes, and common write/enable commands.
+Inquiry and connection-oriented asynchronous commands currently use Command
+Status plus an empty Inquiry Complete result. Unknown opcodes still return
+success so initialization does not wedge, and are logged behind
+`CH_USB_MT_TRACE` for the next protocol increment. This is a controller
+transport facade, not yet a Bluetooth radio, pairing peer, or HID remote.
+
+The reverse-engineered stock userspace transport is now confirmed. The stack
+writes H4-like frames through `/dev/stpbt`: packet type `1` is sent as a
+separate one-byte write, followed by the HCI command payload. `btmtk_usb`
+sends type-1 payloads as class-specific EP0 control-OUT transfers. Interrupt
+endpoint `0x81` returns raw HCI events to the kernel driver, which inserts
+H4 packet type `4` before exposing them through `/dev/stpbt`. Output HID
+traffic will use ACL packet type `2` over bulk OUT endpoint `0x02`; inbound
+ACL data is expected on bulk IN endpoint `0x82`. The Bluetooth HID host path
+uses the existing kernel `/dev/uhid` node (10:239), so successful end-to-end
+validation should create a new UHID-backed input device rather than only
+using the existing `irserv-remote` uinput device.
+
+A static ARM test program copied into the guest opened `/dev/stpbt`, sent
+`HCI_Reset` and `HCI_Read_BD_ADDR`, and received exactly the expected H4
+Command Complete frames:
+
+```text
+reset-rx   04 0e 04 01 03 0c 00
+bdaddr-rx  04 0e 0a 01 09 10 00 01 00 68 76 00 02
+STPBT_HCI_TEST_PASS
+```
+
+This validates the complete transport chain `/dev/stpbt` → `btmtk_usb` →
+facade EP0 → interrupt EP1 → `btmtk_usb` receive ring → userspace. The next
+increment is to trigger or reproduce the real Bluedroid initialization,
+capture any vendor-specific commands, then implement the minimum ACL/L2CAP
+HID path needed for a virtual MTK remote-control peer.

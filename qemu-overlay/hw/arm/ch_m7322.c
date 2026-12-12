@@ -75,7 +75,7 @@ static QEMUTimer *ch_m7322_kick_timer;
  * function whose addition triggers the stock Bluetooth initialisation. */
 #define TYPE_USB_MT7668 "usb-mt7668"
 #define CH_MT7668_INTR_QUEUE_LEN 8
-#define CH_MT7668_INTR_EVENT_MAX 64
+#define CH_MT7668_INTR_EVENT_MAX 128
 #define CH_MT7668_CTRL_EVENT_MAX 128
 #define CH_MT7668_WIFI_QUEUE_LEN 16
 #define CH_MT7668_WIFI_EVENT_MAX 80
@@ -410,20 +410,300 @@ static void ch_mt7668_handle_wmt(ChMt7668State *s,
     }
 }
 
-/* HCI commands are carried by class-specific control-out transfers. Answer
- * with a standard successful Command Complete event on interrupt EP1. This
- * is enough for the stock power-on sequence and keeps later stack commands
- * non-blocking; it is not a Bluetooth controller implementation. */
+/* HCI commands are carried by class-specific control-out transfers. This is
+ * a small controller facade: enough standard command state for Bluedroid's
+ * initialization and scan bookkeeping, plus deterministic empty discovery
+ * results. It is not yet a radio or HID peer implementation. */
+static void ch_mt7668_queue_hci_cc(ChMt7668State *s, uint16_t opcode,
+                                   const uint8_t *ret, unsigned ret_len)
+{
+    uint8_t event[CH_MT7668_INTR_EVENT_MAX] = { 0 };
+    unsigned plen = 3 + ret_len;
+    unsigned len = 2 + plen;
+
+    if (len > sizeof(event)) {
+        return;
+    }
+    event[0] = 0x0e; /* HCI Command Complete */
+    event[1] = plen;
+    event[2] = 1;    /* Num_HCI_Command_Packets */
+    event[3] = opcode & 0xff;
+    event[4] = opcode >> 8;
+    if (ret_len) {
+        memcpy(event + 5, ret, ret_len);
+    }
+    ch_mt7668_queue_intr(s, event, len);
+}
+
+static void ch_mt7668_queue_hci_cc_status(ChMt7668State *s, uint16_t opcode)
+{
+    uint8_t ret[1] = { 0 };
+
+    ch_mt7668_queue_hci_cc(s, opcode, ret, sizeof(ret));
+}
+
+static void ch_mt7668_queue_hci_cs(ChMt7668State *s, uint16_t opcode)
+{
+    uint8_t event[] = {
+        0x0f, 0x04, 0x00, 0x01,
+        opcode & 0xff, opcode >> 8,
+    };
+
+    ch_mt7668_queue_intr(s, event, sizeof(event));
+}
+
+static void ch_mt7668_queue_hci_event(ChMt7668State *s,
+                                      const uint8_t *event, unsigned len)
+{
+    ch_mt7668_queue_intr(s, event, len);
+}
+
 static void ch_mt7668_handle_hci(ChMt7668State *s,
                                  const uint8_t *cmd, unsigned len)
 {
-    uint8_t event[] = { 0x0e, 0x04, 0x01, 0x00, 0x00, 0x00 };
+    uint8_t ret[80] = { 0 };
+    uint16_t opcode;
+    unsigned rlen = 1; /* Most successful commands return one status byte. */
 
-    if (len >= 2) {
-        event[3] = cmd[0];
-        event[4] = cmd[1];
+    if (len < 2) {
+        return;
     }
-    ch_mt7668_queue_intr(s, event, sizeof(event));
+    opcode = cmd[0] | ((uint16_t)cmd[1] << 8);
+
+    if (ch_mt7668_trace_enabled()) {
+        qemu_log_mask(LOG_UNIMP,
+                      "usb-mt7668: hci cmd ogf=%02x ocf=%03x opcode=%04x len=%u\n",
+                      opcode >> 10, opcode & 0x3ff, opcode, len);
+    }
+
+    switch (opcode) {
+    case 0x0401: /* HCI_Inquiry */
+    case 0x0403: /* HCI_Periodic_Inquiry_Mode */
+    case 0x0405: /* HCI_Create_Connection */
+    case 0x0409: /* HCI_Accept_Connection_Request */
+    case 0x0419: /* HCI_Remote_Name_Request */
+    case 0x041c: /* HCI_Read_Remote_Extended_Features */
+    case 0x041b: /* HCI_Read_Remote_Supported_Features */
+        ch_mt7668_queue_hci_cs(s, opcode);
+        if (opcode == 0x0401) {
+            static const uint8_t inquiry_complete[] = { 0x01, 0x01, 0x00 };
+            ch_mt7668_queue_hci_event(s, inquiry_complete,
+                                      sizeof(inquiry_complete));
+        }
+        return;
+
+    case 0x0c03: /* HCI_Reset */
+        s->bt_powered = false;
+        ch_mt7668_queue_hci_cc_status(s, opcode);
+        return;
+
+    case 0x1001: { /* HCI_Read_Local_Version_Information */
+        ret[0] = 0;      /* success */
+        ret[1] = 9;      /* Bluetooth core specification 5.1 */
+        ret[2] = 0;      /* HCI revision */
+        ret[3] = 9;      /* LMP/PAL version */
+        ret[4] = 0xe5;   /* MediaTek manufacturer, little endian */
+        ret[5] = 0x02;
+        ret[6] = 0x01;   /* LMP subversion */
+        ret[7] = 0x00;
+        rlen = 9;
+        break;
+    }
+    case 0x1002: { /* HCI_Read_Local_Supported_Commands */
+        memset(ret, 0xff, sizeof(ret));
+        ret[0] = 0;      /* success; report broad controller support */
+        rlen = 1 + 64;
+        break;
+    }
+    case 0x1003: { /* HCI_Read_Local_Supported_Features */
+        static const uint8_t features[8] = {
+            0xbf, 0xff, 0x8f, 0xfe, 0xdb, 0xff, 0x7b, 0x87
+        };
+        memcpy(ret + 1, features, sizeof(features));
+        rlen = 1 + sizeof(features);
+        break;
+    }
+    case 0x1005: { /* HCI_Read_Buffer_Size */
+        ret[0] = 0;
+        ret[1] = 0xfd;   /* ACL packet length 1021 */
+        ret[2] = 0x03;
+        ret[3] = 64;     /* SCO packet length */
+        ret[4] = 10;     /* total ACL buffers */
+        ret[5] = 0;
+        ret[6] = 8;      /* total SCO buffers */
+        ret[7] = 0;
+        rlen = 8;
+        break;
+    }
+    case 0x1009: { /* HCI_Read_BD_ADDR */
+        static const uint8_t bdaddr[6] = { 0x01, 0x00, 0x68, 0x76, 0x00, 0x02 };
+        memcpy(ret + 1, bdaddr, sizeof(bdaddr));
+        rlen = 1 + sizeof(bdaddr);
+        break;
+    }
+    case 0x0c14: { /* HCI_Read_Local_Name */
+        static const char name[] = "CHiQ MT7668";
+        memcpy(ret + 1, name, sizeof(name));
+        rlen = 1 + 248;
+        break;
+    }
+    case 0x0c17: /* HCI_Read_Page_Timeout */
+        ret[1] = 0x00;
+        ret[2] = 0x20;
+        rlen = 3;
+        break;
+    case 0x0c19: /* HCI_Read_Scan_Enable */
+        ret[1] = 0;
+        rlen = 2;
+        break;
+    case 0x0c1b: /* HCI_Read_Page_Scan_Activity */
+    case 0x0c1d: /* HCI_Read_Inquiry_Scan_Activity */
+        ret[1] = 0x00;
+        ret[2] = 0x10;
+        ret[3] = 0x00;
+        ret[4] = 0x10;
+        rlen = 5;
+        break;
+    case 0x0c23: /* HCI_Read_Class_of_Device */
+        ret[1] = 0x04;   /* Audio/Video major class */
+        ret[2] = 0x18;   /* television/video device */
+        ret[3] = 0x0c;
+        rlen = 4;
+        break;
+    case 0x0c25: /* HCI_Read_Voice_Setting */
+        ret[1] = 0x60;
+        ret[2] = 0x00;
+        rlen = 3;
+        break;
+    case 0x0c39: /* HCI_Read_Current_IAC_LAP */
+        ret[1] = 1;      /* one current IAC: GIAC */
+        ret[2] = 0x33;
+        ret[3] = 0x8b;
+        ret[4] = 0x9e;
+        rlen = 5;
+        break;
+    case 0x0c45: /* HCI_Write_Inquiry_Mode */
+    case 0x0c52: /* HCI_Write_Extended_Inquiry_Response */
+    case 0x0c56: /* HCI_Write_Simple_Pairing_Mode */
+    case 0x0c63: /* HCI_Set_Event_Mask_Page_2 */
+    case 0x0c6d: /* HCI_Write_LE_Host_Support */
+    case 0x0c01: /* HCI_Set_Event_Mask */
+    case 0x0c05: /* HCI_Set_Event_Filter */
+    case 0x0c13: /* HCI_Write_Local_Name */
+    case 0x0c18: /* HCI_Write_Page_Timeout */
+    case 0x0c1a: /* HCI_Write_Scan_Enable */
+    case 0x0c1c: /* HCI_Write_Page_Scan_Activity */
+    case 0x0c1e: /* HCI_Write_Inquiry_Scan_Activity */
+    case 0x0c20: /* HCI_Write_Authentication_Enable */
+    case 0x0c24: /* HCI_Write_Class_of_Device */
+    case 0x0c26: /* HCI_Write_Voice_Setting */
+    case 0x0c28: /* HCI_Write_Automatic_Flush_Timeout */
+    case 0x0c31: /* HCI_Write_SCO_Flow_Control_Enable */
+    case 0x0c33: /* HCI_Host_Buffer_Size */
+    case 0x0c3a: /* HCI_Write_Current_IAC_LAP */
+    case 0x0c47: /* HCI_Write_Page_Scan_Type */
+    case 0x0c43: /* HCI_Write_Inquiry_Scan_Type */
+        ch_mt7668_queue_hci_cc_status(s, opcode);
+        return;
+
+    case 0x2001: /* HCI_LE_Set_Event_Mask */
+    case 0x2005: /* HCI_LE_Set_Random_Address */
+    case 0x2006: /* HCI_LE_Set_Advertising_Parameters */
+    case 0x2008: /* HCI_LE_Set_Advertising_Data */
+    case 0x2009: /* HCI_LE_Set_Scan_Response_Data */
+    case 0x200a: /* HCI_LE_Set_Advertise_Enable */
+    case 0x200b: /* HCI_LE_Set_Scan_Parameters */
+    case 0x200c: /* HCI_LE_Set_Scan_Enable */
+    case 0x2022: /* HCI_LE_Set_Data_Length */
+    case 0x2024: /* HCI_LE_Write_Suggested_Default_Data_Length */
+    case 0x2029: /* HCI_LE_Clear_Resolving_List */
+    case 0x202d: /* HCI_LE_Set_Address_Resolution_Enable */
+    case 0x202e: /* HCI_LE_Set_Resolvable_Private_Address_Timeout */
+    case 0x2031: /* HCI_LE_Set_Default_PHY */
+    case 0x2041: /* HCI_LE_Set_Extended_Scan_Parameters */
+    case 0x2036: /* HCI_LE_Set_Extended_Advertising_Parameters */
+    case 0x2039: /* HCI_LE_Set_Extended_Advertising_Enable */
+    case 0x2042: /* HCI_LE_Set_Extended_Scan_Enable */
+        ch_mt7668_queue_hci_cc_status(s, opcode);
+        return;
+    case 0x2002: /* HCI_LE_Read_Buffer_Size */
+        ret[0] = 0;
+        ret[1] = 251;
+        ret[2] = 0;
+        ret[3] = 4;
+        rlen = 4;
+        break;
+    case 0x2003: /* HCI_LE_Read_Local_Supported_Features */
+        ret[0] = 0;
+        ret[1] = 0xff;   /* Broad BT4.2/5.0 LE controller feature set */
+        rlen = 9;
+        break;
+    case 0x2007: /* HCI_LE_Read_Advertising_Channel_TX_Power */
+        ret[1] = 0;
+        rlen = 2;
+        break;
+    case 0x200f: /* HCI_LE_Read_White_List_Size */
+        ret[1] = 16;
+        rlen = 2;
+        break;
+    case 0x2010: /* HCI_LE_Clear_White_List */
+        ch_mt7668_queue_hci_cc_status(s, opcode);
+        return;
+    case 0x2018: { /* HCI_LE_Rand */
+        for (unsigned i = 1; i < 9; i++) {
+            ret[i] = 0x30 + i + opcode;
+        }
+        rlen = 9;
+        break;
+    }
+    case 0x201c: /* HCI_LE_Read_Supported_States */
+        memset(ret + 1, 0xff, 8);
+        rlen = 9;
+        break;
+    case 0x2023: /* HCI_LE_Read_Suggested_Default_Data_Length */
+        ret[1] = 251;
+        ret[2] = 0;
+        ret[3] = 0x48;
+        ret[4] = 0x08;
+        rlen = 5;
+        break;
+    case 0x202a: /* HCI_LE_Read_Resolving_List_Size */
+        ret[1] = 16;
+        rlen = 2;
+        break;
+    case 0x202f: /* HCI_LE_Read_Maximum_Data_Length */
+        ret[1] = 251;
+        ret[2] = 0;
+        ret[3] = 0x48;
+        ret[4] = 0x08;
+        rlen = 5;
+        break;
+    case 0x203b: /* HCI_LE_Read_Number_of_Supported_Advertising_Sets */
+        ret[1] = 1;
+        rlen = 2;
+        break;
+    case 0x203a: /* HCI_LE_Read_Maximum_Advertising_Data_Length */
+        ret[1] = 31;
+        ret[2] = 0;
+        rlen = 3;
+        break;
+    default:
+        /* Vendor command or an op not needed by the current probe. Treat it
+         * as successful so the Bluetooth stack remains non-blocking, but log
+         * it under CH_USB_MT_TRACE for the runtime-data-path bring-up. */
+        if (ch_mt7668_trace_enabled()) {
+            qemu_log_mask(LOG_UNIMP,
+                          "usb-mt7668: unknown hci opcode=%04x len=%u data=",
+                          opcode, len);
+            for (unsigned i = 0; i < len && i < 32; i++) {
+                qemu_log_mask(LOG_UNIMP, "%02x", cmd[i]);
+            }
+            qemu_log_mask(LOG_UNIMP, "\n");
+        }
+        break;
+    }
+
+    ch_mt7668_queue_hci_cc(s, opcode, ret, rlen);
 }
 
 static uint16_t ch_mt7668_le16(const uint8_t *p)
