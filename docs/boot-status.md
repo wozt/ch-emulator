@@ -920,3 +920,31 @@ pixel decoding and composition. The implementation is still a learned-model
 of the MMA ABI rather than an emulation of the real secure IOMMU page-table
 format, so unusual remap pressure may expose remaining heuristic corner
 cases.
+
+## 2026-12-12 — audio SE/DEC IDMA busy storm fixed
+
+The endless audio messages were a hardware-status modeling bug rather than
+a required DSP emulation step. `HAL_AUDSP_CheckSeIdmaReady()` reads bank
+0x11 register 0x2a80 through the MStar byte-swizzled audio window. That is
+physical RIU byte `0x1F225500` when the audio base is the non-PM bank at
+`0x1F200000`. The IDMA write path sets bit3 or bit4 there to start a DSP
+SRAM transfer, then polls the same byte until the bit clears. Hardware
+treats these as pulse-like transfer-control bits; QEMU's generic register
+store left them set forever, so every transfer looked permanently busy and
+userspace printed `DSP SE Idma check ready fail!(200)` /
+`[MAD2]ERROR: SE DSP IDMA Busy` continuously.
+
+The emulator now auto-clears bits 3 and 4 of that control byte after writes.
+This does not emulate the DSP or move audio data; it only models the
+control-bit lifetime needed by the driver state machine. Validation on
+`/tmp/emmc-debug.img` after about 45 seconds of userspace showed:
+
+- zero `DSP SE Idma check ready fail` messages;
+- zero `SE DSP IDMA Busy` messages;
+- only a small fixed number of `Loading the wrong DSP code type` messages
+  (ten in the test boot), with no repeated IDMA storm.
+
+The audio DSP/R2 processor and its firmware execution remain unemulated, so
+real sound behavior is still out of scope. The remaining wrong-code-type
+messages are therefore expected until either the DSP subsystem is modeled
+or the audio stack is bypassed at a higher level.

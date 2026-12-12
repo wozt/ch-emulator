@@ -1339,6 +1339,14 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         }
     }
     ch_riu_state_write(opaque, offset, value, size);
+    /* Audio SE IDMA control byte (bank 0x11 register 0x2a80, physical
+     * RIU byte 0x1F225500). Bits 3/4 are write-to-start transfer controls;
+     * the DSP/IDMA engine clears them when the requested SRAM transfer is
+     * complete. The audio DSP itself is not emulated, but these control
+     * bits are pulse-like and must not remain busy forever. */
+    if (offset <= 0x225500 && offset + size > 0x225500) {
+        regs[0x225500] &= ~0x18;
+    }
     ch_mmc_hw_trace_write(regs, offset, size);
     ch_emac_write_adjust(regs, offset, value, size);
     /* GOP_INT writes: masking VS0 (bit0 set) acknowledges the emulated
