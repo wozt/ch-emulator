@@ -846,3 +846,39 @@ Validation on `/tmp/emmc-debug.img`:
 This supersedes the earlier statements that the long delay was primarily
 ordinary block-I/O volume or generic TCG slowness. TCG remains slow, but
 the dominant ten-minute pause was the missing EXT_CSD timing byte.
+
+## 2026-12-12 — USB EHCI root hubs probe successfully
+
+Two small but distinct USB hardware-model pieces were missing.
+
+First, the vendor EHCI glue starts an analog UTMI calibration by writing
+`CA_START` at UTMI register `0x3c`, releases it after about 1 ms, and then
+spins until bit1 (`CA_END`) appears. The unimplemented RIU store returned
+zero forever, so `insmod ehci-hcd.ko` remained permanently in the `Loading`
+state. The emulator now completes the calibration while `CA_START` is
+active for the four USB ports.
+
+After that fix the module loaded but every controller failed with
+`can't setup: -110`. The reason was the MStar register layout: despite the
+standard EHCI struct definitions, the vendor `ehci_readl()`/`ehci_writel()`
+helpers double logical offsets inside each 256-byte window and access each
+logical u32 as two 16-bit halves four bytes apart. A contiguous EHCI
+register model therefore put the capability, command and status registers
+at the wrong physical locations.
+
+The emulator now implements a minimal spread-register EHCI facade for the
+four MStar UHC blocks:
+
+- EHCI 1.0 capability registers with a logical 0x10 capability area;
+- one powered root port and no companion controller;
+- self-clearing `USBCMD.RESET`;
+- `USBSTS.HALT` tracking the inverse of `USBCMD.RUN`.
+
+No USB device model is attached yet; this is only the idle host-controller
+register semantics. Validation on `/tmp/emmc-debug.img`:
+
+- `insmod ehci-hcd.ko` no longer remains stuck;
+- all four controllers register root hubs `usb1` through `usb4`;
+- there are no `can't setup` or `probe ... failed -110` messages;
+- `/sys/bus/usb/devices` contains the four root-hub interfaces in the
+  guest and the expected Linux IRQs 65, 39, 68 and 94 are registered.

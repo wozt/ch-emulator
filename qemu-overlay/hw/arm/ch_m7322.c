@@ -821,6 +821,47 @@ static bool ch_overlap(hwaddr offset, unsigned size, hwaddr base, unsigned len)
     return offset < base + len && offset + size > base;
 }
 
+/* Minimal EHCI host-controller facade for the four MStar UHC blocks.
+ * The vendor glue expects the standard capability registers at the UHC
+ * base, with operational registers after a 0x10-byte capability area.
+ * No USB device model is attached; this model is only the idle root-hub
+ * register semantics needed for driver probe, reset, halt and run.
+ * Offsets are RIU-aperture byte offsets for ports 0, 1, 2 and 3. */
+static const uint32_t ch_ehci_uhc_bases[] = {
+    0x204800, 0x201a00, 0x227200, 0x244c00,
+};
+#define CH_EHCI_CAPLEN 0x10
+#define CH_EHCI_USBCMD 0x00
+#define CH_EHCI_USBSTS 0x04
+#define CH_EHCI_CMD_RUN   BIT(0)
+#define CH_EHCI_CMD_RESET BIT(1)
+#define CH_EHCI_STS_HALT  BIT(12)
+
+static int ch_ehci_port_index(hwaddr offset)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(ch_ehci_uhc_bases); i++) {
+        if (offset >= ch_ehci_uhc_bases[i] &&
+            offset < ch_ehci_uhc_bases[i] + 0x200) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* MStar spreads each logical 32-bit EHCI register as two 16-bit halves
+ * four bytes apart, and doubles logical byte offsets inside each 0x100
+ * window (see ehci_readl/writel in the vendor driver). */
+static hwaddr ch_ehci_phys(uint32_t uhc, uint32_t logical)
+{
+    return uhc + (logical & ~0xffU) + ((logical & 0xffU) << 1);
+}
+
+static uint32_t ch_ehci_read32(const uint8_t *regs, hwaddr p)
+{
+    return (ch_le32(regs + p) & 0xffff) |
+           ((ch_le32(regs + p + 4) & 0xffff) << 16);
+}
+
 static uint32_t ch_emac_xiu16_read(uint8_t *regs, uint32_t logical)
 {
     hwaddr p = CH_EMAC16(logical);
@@ -1351,6 +1392,44 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         regs[0x241efc] = rst;
         regs[0x241efc + 1] = rst >> 8;
     }
+    /* USB UTMI calibration completion. The MStar EHCI glue starts the
+     * analog calibration by writing CA_START (bit0) at UTMI register
+     * 0x3c, waits about 1 ms, releases it, then spins until CA_END (bit1)
+     * becomes set. The calibration sequencer is analog hardware outside
+     * the generic RIU store; model it as completing during CA_START.
+     * Offsets are RIU-aperture byte offsets for ports 0, 1, 2 and 3. */
+    {
+        static const uint32_t usb_ca_regs[] = {
+            0x207578, 0x207478, 0x207278, 0x244178,
+        };
+        for (unsigned u = 0; u < ARRAY_SIZE(usb_ca_regs); u++) {
+            uint32_t ca = usb_ca_regs[u];
+            if (offset <= ca + 1 && offset + size > ca) {
+                uint16_t v = ch_fcie_reg(regs, ca);
+                if (v & BIT(0)) {
+                    v |= BIT(1);
+                    regs[ca] = v;
+                    regs[ca + 1] = v >> 8;
+                }
+            }
+        }
+    }
+    /* EHCI USBCMD.RESET is self-clearing once the host-controller reset
+     * completes. The generic Linux core waits up to 250 ms for this bit;
+     * leaving it set produced the former probe failure with -ETIMEDOUT. */
+    {
+        int ehci_port = ch_ehci_port_index(offset);
+        if (ehci_port >= 0) {
+            uint32_t uhc = ch_ehci_uhc_bases[ehci_port];
+            hwaddr cmd = ch_ehci_phys(uhc, CH_EHCI_CAPLEN + CH_EHCI_USBCMD);
+            if (ch_overlap(offset, size, cmd, 4)) {
+                uint32_t v = ch_ehci_read32(regs, cmd);
+                if (v & CH_EHCI_CMD_RESET) {
+                    regs[cmd] &= ~CH_EHCI_CMD_RESET;
+                }
+            }
+        }
+    }
     /* SDIO MIE_EVENT is write-one-to-clear. HalSdio_Platform_ClearEvent()
      * writes the pending mask back and polls until those bits disappear; a
      * plain RW register would instead set them forever. */
@@ -1689,6 +1768,43 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
     uint64_t value = ch_riu_state_read(opaque, offset, size);
 
     value = ch_emac_read_adjust(regs, offset, size, value);
+
+    /* EHCI capability and status registers in the MStar spread layout.
+     * Report EHCI 1.0, a logical 0x10-byte capability area, one powered
+     * root port and no companion controller. USBSTS.HALT tracks the
+     * inverse of USBCMD.RUN; the EHCI core requires this both while
+     * stopping the controller before reset and after run. */
+    {
+        int ehci_port = ch_ehci_port_index(offset);
+        if (ehci_port >= 0) {
+            uint32_t uhc = ch_ehci_uhc_bases[ehci_port];
+            hwaddr cap_lo = ch_ehci_phys(uhc, 0);
+            hwaddr cap_hi = cap_lo + 4;
+            hwaddr hcs_lo = ch_ehci_phys(uhc, 4);
+            hwaddr hcs_hi = hcs_lo + 4;
+            hwaddr sts = ch_ehci_phys(uhc, CH_EHCI_CAPLEN + CH_EHCI_USBSTS);
+            hwaddr cmd = ch_ehci_phys(uhc, CH_EHCI_CAPLEN + CH_EHCI_USBCMD);
+            if (offset == cap_lo && size == 4) {
+                value = (value & ~0xffffULL) | CH_EHCI_CAPLEN;
+            } else if (offset == cap_hi && size == 4) {
+                value = (value & ~0xffffULL) | 0x0100;
+            } else if (offset == hcs_lo && size == 4) {
+                value = (value & ~0xffffULL) | BIT(4) | 1;
+            } else if (offset == hcs_hi && size == 4) {
+                value &= ~0xffffULL;
+            } else if (offset == sts && size == 4) {
+                uint32_t cv = ch_ehci_read32(regs, cmd);
+                if (cv & CH_EHCI_CMD_RUN) {
+                    value &= ~CH_EHCI_STS_HALT;
+                } else {
+                    value |= CH_EHCI_STS_HALT;
+                }
+                value &= ~0xffff0000ULL;
+            } else if (offset == sts + 4 && size == 4) {
+                value &= ~0xffffULL;
+            }
+        }
+    }
 
     /* GE command-queue status: before the first emulated GE command the
      * status register reads zero, which fails MHal_GFLIP_IsTagIDBack's
