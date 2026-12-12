@@ -74,8 +74,24 @@ static QEMUTimer *ch_m7322_kick_timer;
  * the SCO alternate settings, and interface 2 is the vendor wireless
  * function whose addition triggers the stock Bluetooth initialisation. */
 #define TYPE_USB_MT7668 "usb-mt7668"
+#define CH_MT7668_INTR_QUEUE_LEN 8
+#define CH_MT7668_INTR_EVENT_MAX 64
+#define CH_MT7668_CTRL_EVENT_MAX 128
+#define CH_MT7668_REG_COUNT 32
+
 typedef struct ChMt7668State {
     USBDevice dev;
+    uint8_t ctrl_event[CH_MT7668_CTRL_EVENT_MAX];
+    unsigned ctrl_event_len;
+    uint8_t intr_queue[CH_MT7668_INTR_QUEUE_LEN][CH_MT7668_INTR_EVENT_MAX];
+    uint8_t intr_len[CH_MT7668_INTR_QUEUE_LEN];
+    unsigned intr_head;
+    unsigned intr_count;
+    bool bt_powered;
+    struct {
+        uint32_t addr;
+        uint32_t value;
+    } regs[CH_MT7668_REG_COUNT];
 } ChMt7668State;
 OBJECT_DECLARE_SIMPLE_TYPE(ChMt7668State, USB_MT7668)
 
@@ -227,22 +243,231 @@ static const USBDesc ch_mt7668_desc = {
     .str  = ch_mt7668_strings,
 };
 
+static uint32_t ch_mt7668_reg_read(ChMt7668State *s, uint32_t addr)
+{
+    if (addr == 0x80000008) {
+        return 0x7668;
+    }
+    if (addr == 0x80000004) {
+        return 0x8b01;
+    }
+    for (unsigned i = 0; i < CH_MT7668_REG_COUNT; i++) {
+        if (s->regs[i].addr == addr) {
+            return s->regs[i].value;
+        }
+    }
+    return 0;
+}
+
+static void ch_mt7668_reg_write(ChMt7668State *s, uint32_t addr, uint32_t value)
+{
+    unsigned slot = CH_MT7668_REG_COUNT - 1;
+
+    for (unsigned i = 0; i < CH_MT7668_REG_COUNT; i++) {
+        if (s->regs[i].addr == addr || !s->regs[i].addr) {
+            slot = i;
+            break;
+        }
+    }
+    s->regs[slot].addr = addr;
+    s->regs[slot].value = value;
+}
+
+static void ch_mt7668_set_ctrl_event(ChMt7668State *s,
+                                     const uint8_t *event, unsigned len)
+{
+    if (len > sizeof(s->ctrl_event)) {
+        len = sizeof(s->ctrl_event);
+    }
+    memcpy(s->ctrl_event, event, len);
+    s->ctrl_event_len = len;
+}
+
+static void ch_mt7668_queue_intr(ChMt7668State *s,
+                                 const uint8_t *event, unsigned len)
+{
+    unsigned slot;
+
+    if (len > CH_MT7668_INTR_EVENT_MAX ||
+            s->intr_count == CH_MT7668_INTR_QUEUE_LEN) {
+        return;
+    }
+    slot = (s->intr_head + s->intr_count) % CH_MT7668_INTR_QUEUE_LEN;
+    memcpy(s->intr_queue[slot], event, len);
+    s->intr_len[slot] = len;
+    s->intr_count++;
+}
+
+/* Minimal WMT responder used during the stock btmtk_usb probe. The facade
+ * reports that the ROM patch is already active, which avoids implementing
+ * the large firmware-download state machine while still exercising the
+ * stock power-on/HCI initialization path. */
+static void ch_mt7668_handle_wmt(ChMt7668State *s,
+                                 const uint8_t *cmd, unsigned len)
+{
+    static const uint8_t patch_ready[] = {
+        0xe4, 0x05, 0x02, 0x17, 0x01, 0x00, 0x01
+    };
+    uint8_t event[16] = { 0xe4, 0x05, 0x02, 0x06, 0x01, 0x00, 0x00 };
+
+    if (len == 8 && cmd[0] == 0x6f && cmd[1] == 0xfc &&
+            cmd[3] == 0x01 && cmd[4] == 0x17) {
+        ch_mt7668_set_ctrl_event(s, patch_ready, sizeof(patch_ready));
+        return;
+    }
+
+    if (len == 9 && cmd[0] == 0x6f && cmd[1] == 0xfc &&
+            cmd[3] == 0x01 && cmd[4] == 0x06) {
+        if (cmd[7] == 0x04) {
+            uint8_t power_event[] = {
+                0xe4, 0x07, 0x02, 0x06, 0x03, 0x00, 0x00, 0x04, 0x00
+            };
+            power_event[8] = s->bt_powered ? 0x04 : 0x00;
+            ch_mt7668_set_ctrl_event(s, power_event, sizeof(power_event));
+            return;
+        }
+        s->bt_powered = cmd[8] != 0;
+        ch_mt7668_set_ctrl_event(s, event, 7);
+        return;
+    }
+
+    if (getenv("CH_USB_MT_TRACE")) {
+        qemu_log_mask(LOG_UNIMP, "usb-mt7668: unhandled WMT command");
+        for (unsigned i = 0; i < len; i++) {
+            qemu_log_mask(LOG_UNIMP, " %02x", cmd[i]);
+        }
+        qemu_log_mask(LOG_UNIMP, "\n");
+    }
+}
+
+/* HCI commands are carried by class-specific control-out transfers. Answer
+ * with a standard successful Command Complete event on interrupt EP1. This
+ * is enough for the stock power-on sequence and keeps later stack commands
+ * non-blocking; it is not a Bluetooth controller implementation. */
+static void ch_mt7668_handle_hci(ChMt7668State *s,
+                                 const uint8_t *cmd, unsigned len)
+{
+    uint8_t event[] = { 0x0e, 0x04, 0x01, 0x00, 0x00, 0x00 };
+
+    if (len >= 2) {
+        event[3] = cmd[0];
+        event[4] = cmd[1];
+    }
+    ch_mt7668_queue_intr(s, event, sizeof(event));
+}
+
 static void ch_mt7668_handle_control(USBDevice *dev, USBPacket *p,
                                      int request, int value, int index,
                                      int length, uint8_t *data)
 {
+    ChMt7668State *s = USB_MT7668(dev);
+    uint32_t addr = ((uint32_t)value << 16) | index;
+    uint32_t v;
+
     if (usb_desc_handle_control(dev, p, request, value, index,
                                 length, data) >= 0) {
         return;
+    }
+
+    if (request == (VendorDeviceRequest | 0x63) && length >= 4) {
+        v = ch_mt7668_reg_read(s, addr);
+        data[0] = v & 0xff;
+        data[1] = (v >> 8) & 0xff;
+        data[2] = (v >> 16) & 0xff;
+        data[3] = (v >> 24) & 0xff;
+        p->actual_length = 4;
+        return;
+    }
+
+    if (request == (VendorDeviceOutRequest | 0x66) && length >= 4) {
+        v = data[0] | (data[1] << 8) | ((uint32_t)data[2] << 16) |
+            ((uint32_t)data[3] << 24);
+        ch_mt7668_reg_write(s, addr, v);
+        return;
+    }
+
+    /* MT7662 probing is expected to yield chip-id zero before the driver
+     * tries the MT7668 register protocol. */
+    if ((request == (VendorDeviceRequest | 0x07) ||
+            request == (VendorDeviceRequest | 0x47)) && length >= 4) {
+        memset(data, 0, 4);
+        p->actual_length = 4;
+        return;
+    }
+    if (request == (VendorDeviceOutRequest | 0x02) ||
+            request == (VendorDeviceOutRequest | 0x42) ||
+            request == (VendorDeviceOutRequest | 0x04) ||
+            request == (VendorDeviceOutRequest | 0x91)) {
+        return;
+    }
+
+    if (request == (((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_DEVICE) << 8) | 0x01) &&
+            value == 0x30 && length > 0) {
+        ch_mt7668_handle_wmt(s, data, length);
+        return;
+    }
+
+    if (request == (VendorDeviceRequest | 0x01) && value == 0x30) {
+        unsigned len = s->ctrl_event_len;
+
+        if (!len) {
+            p->status = USB_RET_STALL;
+            return;
+        }
+        if (len > length) {
+            len = length;
+        }
+        memcpy(data, s->ctrl_event, len);
+        p->actual_length = len;
+        s->ctrl_event_len = 0;
+        return;
+    }
+
+    if (request == ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_DEVICE) << 8) &&
+            length > 0) {
+        ch_mt7668_handle_hci(s, data, length);
+        return;
+    }
+
+    if (getenv("CH_USB_MT_TRACE")) {
+        qemu_log_mask(LOG_UNIMP,
+                      "usb-mt7668: unhandled control req=0x%x value=0x%x index=0x%x len=%d\n",
+                      request, value, index, length);
     }
     p->status = USB_RET_STALL;
 }
 
 static void ch_mt7668_handle_data(USBDevice *dev, USBPacket *p)
 {
-    /* No Bluetooth/WiFi protocol engine is emulated yet. STALL is a valid
-     * endpoint response and keeps probing drivers from waiting forever. */
-    p->status = USB_RET_STALL;
+    ChMt7668State *s = USB_MT7668(dev);
+    uint8_t ep = p->ep->nr;
+
+    if (p->pid == USB_TOKEN_OUT) {
+        /* Firmware/ACL/WiFi transmit payloads are accepted and discarded by
+         * this facade. Consuming them avoids spurious probe stalls. */
+        usb_packet_skip(p, p->iov.size);
+        return;
+    }
+
+    if (p->pid != USB_TOKEN_IN) {
+        p->status = USB_RET_STALL;
+        return;
+    }
+
+    if (ep == 1 && s->intr_count) {
+        unsigned len = s->intr_len[s->intr_head];
+
+        if (len > p->iov.size) {
+            len = p->iov.size;
+        }
+        usb_packet_copy(p, s->intr_queue[s->intr_head], len);
+        s->intr_head = (s->intr_head + 1) % CH_MT7668_INTR_QUEUE_LEN;
+        s->intr_count--;
+        return;
+    }
+
+    /* NAK is the normal no-data answer for interrupt/bulk IN endpoints. */
+    p->status = USB_RET_NAK;
 }
 
 static void ch_mt7668_realize(USBDevice *dev, Error **errp)

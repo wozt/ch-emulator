@@ -1018,3 +1018,41 @@ id `ffffffff`, reports `Unknown chip`, and unbinds, while the WiFi driver
 cannot perform firmware/chip initialization. This is sufficient for the
 input/uinput dependency chain, but real Bluetooth pairing and WiFi still
 require a protocol-level MT7668 model or a pass-through device.
+
+## 2026-12-12 — minimal MT7668 vendor protocol completes the Bluetooth probe
+
+The USB facade now implements the small vendor-control subset used by the
+stock Bluetooth probe instead of stalling every transfer:
+
+- register reads/writes through vendor requests `0x63`/`0x66`;
+- MT7668 chip id `0x7668` at `0x80000008`;
+- firmware version `0x8b01` at `0x80000004`, which the stock driver treats
+  as an MT7668 E2 chip and maps to `mt7668_patch_e2_hdr.bin`;
+- WMT patch-status and power-status responses reporting the ROM patch as
+  ready and Bluetooth power as available;
+- successful HCI Command Complete events on interrupt endpoint `0x81`;
+- NAK rather than STALL when interrupt/bulk IN endpoints have no data.
+
+The exact firmware-version values were recovered from the stock, non-stripped
+`btmtk_usb.ko`: the driver accepts only `0x8a00` as E1 and `0x8b01` as E2.
+Returning zero previously produced `Unknown MT7668 fw version 0x0`, an empty
+patch filename, and repeated `request_firmware` failures.
+
+Validation on `/tmp/emmc-debug.img` reached a complete stock Bluetooth
+kernel/userspace chain:
+
+- `btmtk_usb_cap_init: chip id = 7668`;
+- `This is MT7668 E2 chip`;
+- `btmtk_usb_load_rom_patch_7668: no need to load rom patch`;
+- `PROBE(3) -> WORKING(4)` and `btmtk_usb_probe: end`;
+- `uinput.ko` is loaded by the stock Ralink Bluetooth initialization;
+- `irserv-remote` is created and irserv remains in proxy mode with its four
+  configured bindings;
+- the userspace Bluetooth manager initializes GAP/HID/A2DP callbacks and
+  finishes `Initialize() done`.
+
+This is still a probe/initialization facade rather than a Bluetooth radio or
+WiFi MAC implementation. The wireless driver now reaches
+`nicpmWakeUpWiFi()` but rejects the chip id because the WiFi-facing register
+map (`TOP_HCR`/`TOP_HVR` at `0x800210xx`, not the Bluetooth bootstrap register
+at `0x80000008`) is not modeled yet.
