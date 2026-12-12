@@ -355,6 +355,7 @@ void ch_mma_note_unmap(uint64_t iova);
  * ------------------------------------------------------------------------ */
 
 #define CH_MMA_MAX_RECS 64
+#define CH_MMA_MAX_RANGES 256
 #define CH_MMA_MAP_SIZE 16384 /* power-of-two open-addressing table */
 #define CH_MMA_IOVA_BASE 0x200000000ULL
 
@@ -362,13 +363,42 @@ typedef struct ChMmaRec {
     uint32_t pa_list_phys;
     uint32_t pa_list_len;
     uint32_t va_out_phys;
+    uint64_t initial_iova;
+    int64_t entry_ns;
+    uint32_t iova_page;
+    uint32_t num_pages;
     bool used;
     bool resolved;
+    /* Temp memrefs are reused by the kernel TEE glue. Snapshot the input
+     * page list at SMC entry so later invocations cannot overwrite it. */
+    uint8_t pa_list[1024];
 } ChMmaRec;
 
+typedef struct ChMmaRange {
+    uint32_t iova_page;
+    uint32_t num_pages;
+    bool used;
+} ChMmaRange;
+
 static ChMmaRec ch_mma_recs[CH_MMA_MAX_RECS];
-static uint32_t ch_mma_map_key[CH_MMA_MAP_SIZE]; /* iova page index +1, 0=empty */
+static ChMmaRange ch_mma_ranges[CH_MMA_MAX_RANGES];
+static uint32_t ch_mma_map_key[CH_MMA_MAP_SIZE]; /* iova page index +1, 0=never used */
 static uint64_t ch_mma_map_val[CH_MMA_MAP_SIZE]; /* bus phys page base */
+static bool ch_mma_map_used[CH_MMA_MAP_SIZE];
+static QEMUTimer *ch_mma_timer;
+static void ch_mma_learn(void);
+static void ch_mma_timer_cb(void *opaque);
+
+static void ch_mma_timer_kick(void)
+{
+    if (!ch_mma_timer) {
+        ch_mma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ch_mma_timer_cb, NULL);
+    }
+    /* Poll soon after the SMC entry. The OP-TEE invocation normally completes
+     * before the next Linux ioctl; polling while records are unresolved avoids
+     * depending on an exact emulation-time duration for the secure call. */
+    timer_mod(ch_mma_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+}
 
 static uint64_t ch_mem_rd64(uint32_t phys)
 {
@@ -382,38 +412,102 @@ void ch_mma_note_map(uint32_t pa_list_phys, uint32_t pa_list_len,
                      uint32_t va_out_phys)
 {
     int i;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t copy_len = MIN(pa_list_len,
+                            (uint32_t)sizeof(ch_mma_recs[0].pa_list));
+    uint8_t list_copy[sizeof(ch_mma_recs[0].pa_list)];
+
+    cpu_physical_memory_read(pa_list_phys, list_copy, copy_len);
+    /* OP-TEE may yield for RPC and be resumed with the same teesmc buffer.
+     * Those resumes are separate SMC entries but one logical TA invocation. */
+    for (i = 0; i < CH_MMA_MAX_RECS; i++) {
+        ChMmaRec *rec = &ch_mma_recs[i];
+        if (rec->used && rec->pa_list_phys == pa_list_phys &&
+            rec->pa_list_len == copy_len && rec->va_out_phys == va_out_phys &&
+            now - rec->entry_ns < 1000000 &&
+            !memcmp(rec->pa_list, list_copy, copy_len)) {
+            return;
+        }
+    }
     for (i = 0; i < CH_MMA_MAX_RECS; i++) {
         if (!ch_mma_recs[i].used) {
             ch_mma_recs[i] = (ChMmaRec){
                 .pa_list_phys = pa_list_phys,
-                .pa_list_len = pa_list_len,
+                .pa_list_len = copy_len,
                 .va_out_phys = va_out_phys,
+                .entry_ns = now,
                 .used = true,
             };
+            memcpy(ch_mma_recs[i].pa_list, list_copy, copy_len);
+            ch_mma_recs[i].initial_iova = ch_mem_rd64(va_out_phys);
             qemu_log_mask(LOG_UNIMP,
-                          "ch-mma: rec%d map pa_list=0x%x len=0x%x va_out=0x%x\n",
-                          i, pa_list_phys, pa_list_len, va_out_phys);
+                          "ch-mma: rec%d map pa_list=0x%x len=0x%x va_out=0x%x initial=0x%llx\n",
+                          i, pa_list_phys, copy_len, va_out_phys,
+                          (unsigned long long)ch_mma_recs[i].initial_iova);
+            ch_mma_timer_kick();
             return;
         }
     }
 }
 
-void ch_mma_note_unmap(uint64_t iova)
+static void ch_mma_note_range(uint32_t iova_page, uint32_t num_pages)
 {
-    /* Simple correct-enough invalidation: drop every learned page inside
-     * the unmapped IOVA's recorded range. Ranges are not tracked here, so
-     * clear all mappings whose IOVA page lies within 16MiB after the base;
-     * re-learning happens lazily on the next access. */
-    uint32_t base = (uint32_t)(iova & 0xffffffff) >> 12;
-    int i;
-    for (i = 0; i < CH_MMA_MAP_SIZE; i++) {
-        uint32_t k = ch_mma_map_key[i];
-        if (k && (k - 1) >= base && (k - 1) < base + 4096) {
-            ch_mma_map_key[i] = 0;
+    int i, free_slot = -1;
+    if (!num_pages) {
+        return;
+    }
+    for (i = 0; i < CH_MMA_MAX_RANGES; i++) {
+        if (ch_mma_ranges[i].used && ch_mma_ranges[i].iova_page == iova_page) {
+            ch_mma_ranges[i].num_pages = num_pages;
+            return;
+        }
+        if (!ch_mma_ranges[i].used && free_slot < 0) {
+            free_slot = i;
         }
     }
-    qemu_log_mask(LOG_UNIMP, "ch-mma: unmap iova=0x%llx\n",
-                  (unsigned long long)iova);
+    if (free_slot >= 0) {
+        ch_mma_ranges[free_slot] = (ChMmaRange){
+            .iova_page = iova_page,
+            .num_pages = num_pages,
+            .used = true,
+        };
+    }
+}
+
+void ch_mma_note_unmap(uint64_t iova)
+{
+    uint32_t base = (uint32_t)(iova & 0xffffffff) >> 12;
+    uint32_t pages = 0;
+    int i, r;
+
+    for (r = 0; r < CH_MMA_MAX_RANGES; r++) {
+        if (ch_mma_ranges[r].used && ch_mma_ranges[r].iova_page == base) {
+            pages = MAX(pages, ch_mma_ranges[r].num_pages);
+            ch_mma_ranges[r].used = false;
+        }
+    }
+    if (!pages) {
+        for (r = 0; r < CH_MMA_MAX_RECS; r++) {
+            ChMmaRec *rec = &ch_mma_recs[r];
+            if (rec->used && rec->resolved && rec->iova_page == base) {
+                pages = MAX(pages, rec->num_pages);
+            } else if (rec->used && !rec->resolved &&
+                       ch_mem_rd64(rec->va_out_phys) == iova) {
+                rec->used = false;
+            }
+        }
+    }
+    if (!pages) {
+        pages = 1;
+    }
+    for (i = 0; i < CH_MMA_MAP_SIZE; i++) {
+        uint32_t k = ch_mma_map_key[i];
+        if (k && (k - 1) >= base && (k - 1) < base + pages) {
+            ch_mma_map_used[i] = false;
+        }
+    }
+    qemu_log_mask(LOG_UNIMP, "ch-mma: unmap iova=0x%llx pages=%u\n",
+                  (unsigned long long)iova, pages);
 }
 
 static void ch_mma_insert(uint32_t iova_page, uint64_t phys)
@@ -422,9 +516,10 @@ static void ch_mma_insert(uint32_t iova_page, uint64_t phys)
     int i;
     for (i = 0; i < 64; i++) {
         uint32_t slot = (h + i) & (CH_MMA_MAP_SIZE - 1);
-        if (!ch_mma_map_key[slot] || ch_mma_map_key[slot] == iova_page + 1) {
+        if (!ch_mma_map_used[slot] || ch_mma_map_key[slot] == iova_page + 1) {
             ch_mma_map_key[slot] = iova_page + 1;
             ch_mma_map_val[slot] = phys;
+            ch_mma_map_used[slot] = true;
             return;
         }
     }
@@ -439,7 +534,7 @@ static int ch_mma_lookup(uint32_t iova_page, uint64_t *phys)
         if (!ch_mma_map_key[slot]) {
             return 0;
         }
-        if (ch_mma_map_key[slot] == iova_page + 1) {
+        if (ch_mma_map_used[slot] && ch_mma_map_key[slot] == iova_page + 1) {
             *phys = ch_mma_map_val[slot];
             return 1;
         }
@@ -453,23 +548,37 @@ static void ch_mma_learn(void)
     for (r = 0; r < CH_MMA_MAX_RECS; r++) {
         ChMmaRec *rec = &ch_mma_recs[r];
         uint64_t iova, pa;
+        uint64_t learned = 0;
         uint32_t low, off, total;
         if (!rec->used || rec->resolved) {
             continue;
         }
         iova = ch_mem_rd64(rec->va_out_phys);
+        if (iova == rec->initial_iova) {
+            if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - rec->entry_ns <
+                100000000) {
+                continue;
+            }
+            rec->resolved = true;
+            rec->used = false;
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-mma: rec%d expired unchanged iova=0x%llx\n",
+                          r, (unsigned long long)iova);
+            continue;
+        }
         if (!(iova & CH_MMA_IOVA_BASE) || (iova & 0xfff)) {
-            continue; /* not written yet or implausible */
+            continue;
         }
         low = (uint32_t)(iova & 0xffffffffULL);
         /* Walk the (start,size) run list; IOVA pages are sequential. */
         {
             uint32_t iova_page = low >> 12;
             uint32_t pos;
-            uint64_t learned = 0;
+            learned = 0;
             for (pos = 0; pos + 16 <= rec->pa_list_len; pos += 16) {
-                uint64_t start = ch_mem_rd64(rec->pa_list_phys + pos);
-                uint64_t size = ch_mem_rd64(rec->pa_list_phys + pos + 8);
+                uint64_t start, size;
+                memcpy(&start, rec->pa_list + pos, sizeof(start));
+                memcpy(&size, rec->pa_list + pos + 8, sizeof(size));
                 uint64_t p;
                 if (!size || size > 0x2000000) {
                     break;
@@ -485,15 +594,35 @@ static void ch_mma_learn(void)
                           r, (unsigned long long)iova,
                           (unsigned long long)learned);
         }
+        rec->iova_page = low >> 12;
+        rec->num_pages = learned;
         rec->resolved = true;
+        ch_mma_note_range(rec->iova_page, rec->num_pages);
+        rec->used = false;
         (void)pa; (void)off; (void)total;
+    }
+}
+
+static void ch_mma_timer_cb(void *opaque)
+{
+    bool pending = false;
+    (void)opaque;
+    ch_mma_learn();
+    for (int i = 0; i < CH_MMA_MAX_RECS; i++) {
+        if (ch_mma_recs[i].used && !ch_mma_recs[i].resolved) {
+            pending = true;
+            break;
+        }
+    }
+    if (pending) {
+        timer_mod(ch_mma_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
     }
 }
 
 /* Translate a MIU0 bus address produced from a 32-bit GE/GOP register value.
  * Returns the backing physical page base + offset when the page is a learned
  * IOVA mapping, or the input unchanged otherwise. */
-static hwaddr ch_mma_translate(hwaddr addr)
+hwaddr ch_mma_translate(hwaddr addr)
 {
     uint32_t low;
     uint32_t page;

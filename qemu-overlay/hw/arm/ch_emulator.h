@@ -175,6 +175,7 @@ void ch_jpeg_reset(void);
 void ch_ge_write(uint8_t *regs, hwaddr offset, uint64_t value,
                  unsigned size);
 void ch_ge_reset(void);
+hwaddr ch_mma_translate(hwaddr addr);
 
 /* M7322 machine (ch_m7322.c), referenced by the shared mstar glue. */
 extern const MemoryRegionOps ch_m7322_riu_ops;

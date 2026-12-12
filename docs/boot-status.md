@@ -882,3 +882,41 @@ register semantics. Validation on `/tmp/emmc-debug.img`:
 - there are no `can't setup` or `probe ... failed -110` messages;
 - `/sys/bus/usb/devices` contains the four root-hub interfaces in the
   guest and the expected Linux IRQs 65, 39, 68 and 94 are registered.
+
+## 2026-12-12 — userspace GOP scanout translated through MMA/IOVA
+
+The noisy userspace scanout was not a pixel-format or DirectFB problem.
+GE already had an MMA/IOVA learning path, but GOP scanout read framebuffer
+addresses as raw contiguous physical memory. Userspace graphics buffers are
+instead allocated through the OP-TEE MMA trusted application as IOVAs in the
+`0x2_00000000` window and backed by physically scattered pages, so direct
+scanout read unrelated memory and produced pseudo-random noise.
+
+The OP-TEE message parser was also using the wrong ABI. This kernel uses the
+legacy `teesmc32_arg` format: a 24-byte header followed immediately by
+12-byte parameters. For `MAP_IOVA`, parameter 2 is the physical run list and
+parameter 3 is the temporary output cell receiving the assigned IOVA. The
+emulator now parses that format, snapshots the run list at SMC entry because
+the kernel reuses temporary OP-TEE memory, and learns the resulting page
+mappings shortly after the trusted application writes the output cell.
+Learned mappings are stored page-granularly; learned allocation ranges are
+kept separately so temporary records can be recycled and unmaps invalidate
+only the affected range.
+
+GOP scanout now uses the same translation as GE and copies each scanline in
+page-sized fragments before decoding pixels. Validation on
+`/tmp/emmc-debug.img` produced two direct visual checkpoints:
+
+- the bootlogo changed from noise to a clean centered white CHiQ logo on a
+  black 1920x1080 screen;
+- after userspace initialization the active planes were
+  `gop0` 1280x720 at IOVA `0x2013a1000` and `gop2` 1920x1080 at IOVA
+  `0x2007eb000`, and the screen showed the real TV UI message
+  `Signal faible ou absent` instead of noise.
+
+This validates the end-to-end userspace display path for the static UI:
+MMA allocation tracking, scattered-page translation, GOP/GWIN scanout,
+pixel decoding and composition. The implementation is still a learned-model
+of the MMA ABI rather than an emulation of the real secure IOMMU page-table
+format, so unusual remap pressure may expose remaining heuristic corner
+cases.

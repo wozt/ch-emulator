@@ -302,6 +302,25 @@ static bool ch_read_guest(hwaddr addr, void *buf, hwaddr len)
                             buf, len, false) == MEMTX_OK;
 }
 
+static bool ch_read_guest_iova(hwaddr addr, void *buf, hwaddr len)
+{
+    /* GOP scanout addresses use the same MMA IOVA space as GE in userspace.
+     * The backing pages are physically scattered, so translate and copy one
+     * guest page at a time rather than treating a whole row as contiguous. */
+    uint8_t *p = buf;
+    while (len) {
+        hwaddr chunk = MIN(len, 0x1000 - (addr & 0xfff));
+        hwaddr taddr = ch_mma_translate(addr);
+        if (!ch_read_guest(taddr, p, chunk)) {
+            return false;
+        }
+        p += chunk;
+        addr += chunk;
+        len -= chunk;
+    }
+    return true;
+}
+
 static void ch_blend_pixel(uint32_t *dst, uint8_t r, uint8_t g, uint8_t b,
                            unsigned alpha)
 {
@@ -363,7 +382,7 @@ static void ch_render_plane(ChDisplayState *s, ChGwinPlane *p,
                          (uint64_t)p->src_x * bytespp;
         uint32_t *out = fb + (size_t)y * surface_w;
 
-        if (!ch_read_guest(rowaddr, row, p->pitch)) {
+        if (!ch_read_guest_iova(rowaddr, row, p->pitch)) {
             continue;
         }
         for (int x = x0; x < x1; x++) {

@@ -76,7 +76,7 @@ index da1c46e..2b8482e 100644
          env->aarch64 = true;
  #if defined(CONFIG_USER_ONLY)
 diff --git a/target/arm/helper.c b/target/arm/helper.c
-index 6787018..132f067 100644
+index 6787018..323761c 100644
 --- a/target/arm/helper.c
 +++ b/target/arm/helper.c
 @@ -26,6 +26,11 @@
@@ -163,7 +163,7 @@ index 6787018..132f067 100644
      if (tcg_enabled()) {
          /*
           * Note that new_el can never be 0.  If cur_el is 0, then
-@@ -12054,6 +12117,123 @@ void arm_cpu_do_interrupt(CPUState *cs)
+@@ -12054,6 +12117,111 @@ void arm_cpu_do_interrupt(CPUState *cs)
                        env->exception.syndrome);
      }
  
@@ -203,74 +203,62 @@ index 6787018..132f067 100644
 +                qemu_log_mask(LOG_UNIMP, "ch-smcarg: parg=%x %s\n",
 +                              parg, hexbuf);
 +                /* ch-emulator: parse OP-TEE INVOKE messages addressed to
-+                 * the MMA trusted application. The message header is eight
-+                 * u32 fields (cmd, func, session, cancel_id, pad, ret,
-+                 * ret_origin, num_params); each param is 32 bytes with a
-+                 * u64 attr, and TMEM params carry buffer/size u64s at +8/+16.
-+                 * MAP_IOVA (func 1) passes the physical page-list as param2
-+                 * and the IOVA output cell as param3; UNMAP_IOVA (func 2)
-+                 * passes the IOVA by reference as param1. */
++                 * the MMA trusted application. This kernel uses the legacy
++                 * 32-bit teesmc32_arg ABI, not the modern OP-TEE msg layout:
++                 * six u32 header fields (cmd, ta_func, session, ret,
++                 * ret_origin, num_params), followed immediately by 12-byte
++                 * params (attr, buf_ptr/value, size). MAP_IOVA passes the
++                 * physical page-list as param2 and the IOVA output cell as
++                 * param3; UNMAP_IOVA passes the IOVA by reference as param1. */
 +                {
-+                    uint8_t hdr[32];
++                    uint8_t hdr[24];
 +                    uint32_t cmd, func, nparams;
 +                    cpu_physical_memory_read(parg, hdr, sizeof(hdr));
 +                    cmd = hdr[0] | (hdr[1] << 8) | (hdr[2] << 16) |
 +                          ((uint32_t)hdr[3] << 24);
 +                    func = hdr[4] | (hdr[5] << 8) | (hdr[6] << 16) |
 +                           ((uint32_t)hdr[7] << 24);
-+                    nparams = hdr[28] | (hdr[29] << 8) | (hdr[30] << 16) |
-+                              ((uint32_t)hdr[31] << 24);
-+                    if (nparams >= 1 && nparams <= 8 && func <= 0x10 &&
++                    nparams = hdr[20] | (hdr[21] << 8) | (hdr[22] << 16) |
++                              ((uint32_t)hdr[23] << 24);
++                    if (nparams >= 1 && nparams <= 4 && func <= 0x10 &&
 +                        cmd <= 0x10) {
-+                        uint8_t pb[4 * 32];
-+                        uint64_t attr[4] = {0}, tbuf[4] = {0}, tsz[4] = {0};
++                        uint8_t pb[4 * 12];
++                        uint32_t attr[4] = {0}, tbuf[4] = {0}, tsz[4] = {0};
 +                        int pi;
-+                        cpu_physical_memory_read(parg + 32, pb, sizeof(pb));
++                        cpu_physical_memory_read(parg + 24, pb, sizeof(pb));
 +                        for (pi = 0; pi < 4 && pi < (int)nparams; pi++) {
-+                            int o;
-+                            uint8_t *e = pb + pi * 32;
-+                            for (o = 0; o < 8; o++) {
-+                                attr[pi] |= (uint64_t)e[o] << (o * 8);
-+                                tbuf[pi] |= (uint64_t)e[8 + o] << (o * 8);
-+                                tsz[pi] |= (uint64_t)e[16 + o] << (o * 8);
-+                            }
++                            uint8_t *e = pb + pi * 12;
++                            attr[pi] = e[0] | (e[1] << 8) | (e[2] << 16) |
++                                       ((uint32_t)e[3] << 24);
++                            tbuf[pi] = e[4] | (e[5] << 8) | (e[6] << 16) |
++                                       ((uint32_t)e[7] << 24);
++                            tsz[pi] = e[8] | (e[9] << 8) | (e[10] << 16) |
++                                      ((uint32_t)e[11] << 24);
 +                        }
 +                        qemu_log_mask(LOG_UNIMP,
 +                            "ch-optee: parg=%x cmd=%x func=%x np=%u "
-+                            "a=%llx/%llx/%llx/%llx b=%llx/%llx/%llx/%llx "
-+                            "s=%llx/%llx/%llx/%llx\n",
++                            "a=%x/%x/%x/%x b=%x/%x/%x/%x "
++                            "s=%x/%x/%x/%x\n",
 +                            parg, cmd, func, nparams,
-+                            (unsigned long long)attr[0],
-+                            (unsigned long long)attr[1],
-+                            (unsigned long long)attr[2],
-+                            (unsigned long long)attr[3],
-+                            (unsigned long long)tbuf[0],
-+                            (unsigned long long)tbuf[1],
-+                            (unsigned long long)tbuf[2],
-+                            (unsigned long long)tbuf[3],
-+                            (unsigned long long)tsz[0],
-+                            (unsigned long long)tsz[1],
-+                            (unsigned long long)tsz[2],
-+                            (unsigned long long)tsz[3]);
++                            attr[0], attr[1], attr[2], attr[3],
++                            tbuf[0], tbuf[1], tbuf[2], tbuf[3],
++                            tsz[0], tsz[1], tsz[2], tsz[3]);
 +                        if (func == 1 && nparams == 4 &&
 +                            tbuf[2] >= 0x20000000 && tbuf[2] < 0x60000000 &&
 +                            tsz[2] >= 16 && tsz[2] < 0x100000 &&
 +                            tbuf[3] >= 0x20000000 && tbuf[3] < 0x60000000) {
 +                            qemu_log_mask(LOG_UNIMP,
-+                                "ch-optee: MAP_IOVA pa_list=%llx len=%llx "
-+                                "va_out=%llx\n",
-+                                (unsigned long long)tbuf[2],
-+                                (unsigned long long)tsz[2],
-+                                (unsigned long long)tbuf[3]);
-+                            ch_mma_note_map((uint32_t)tbuf[2], (uint32_t)tsz[2],
-+                                            (uint32_t)tbuf[3]);
++                                "ch-optee: MAP_IOVA pa_list=%x len=%x "
++                                "va_out=%x\n",
++                                tbuf[2], tsz[2], tbuf[3]);
++                            ch_mma_note_map(tbuf[2], tsz[2], tbuf[3]);
 +                        } else if (func == 2 && nparams >= 2 &&
 +                                   tbuf[1] >= 0x20000000 &&
 +                                   tbuf[1] < 0x60000000) {
 +                            uint8_t iv[8];
 +                            uint64_t iova = 0;
 +                            int o;
-+                            cpu_physical_memory_read((uint32_t)tbuf[1], iv, 8);
++                            cpu_physical_memory_read(tbuf[1], iv, 8);
 +                            for (o = 0; o < 8; o++) {
 +                                iova |= (uint64_t)iv[o] << (o * 8);
 +                            }
@@ -287,7 +275,7 @@ index 6787018..132f067 100644
      if (tcg_enabled() && arm_is_psci_call(cpu, cs->exception_index)) {
          arm_handle_psci_call(cpu);
          qemu_log_mask(CPU_LOG_INT, "...handled as PSCI call\n");
-@@ -12602,6 +12782,25 @@ static inline uint8_t do_usad(uint8_t a, uint8_t b)
+@@ -12602,6 +12770,25 @@ static inline uint8_t do_usad(uint8_t a, uint8_t b)
      }
  }
  
