@@ -948,3 +948,32 @@ The audio DSP/R2 processor and its firmware execution remain unemulated, so
 real sound behavior is still out of scope. The remaining wrong-code-type
 messages are therefore expected until either the DSP subsystem is modeled
 or the audio stack is bypassed at a higher level.
+
+## 2026-12-12 — irserv restart loop root-caused to missing Bluetooth USB device
+
+The repeating `[irserv] starting dev=/dev/input/event0` loop is not an IR
+input-device absence. The kernel registers `MStar Smart TV IR Receiver` as
+`input0`/`event0` correctly, and `/dev/uinput` exists with the expected
+`10:223` char device number. The failure is that opening it returns
+`ENODEV` because `uinput.ko` is never loaded.
+
+On the real TV this module is loaded as part of the internal Bluetooth USB
+dongle path (`/applications/Bluetooth/ralink/7632/drv/uinput.ko`). The
+emulator currently exposes only the four EHCI root hubs and no USB device
+behind them, so that Bluetooth path never runs. This also explains why no
+input devices beyond the IR receiver appear.
+
+Live validation in the emulator confirmed the dependency chain:
+
+- manual `insmod /applications/Bluetooth/ralink/7632/drv/uinput.ko`
+  succeeds;
+- `irserv` then creates `irserv-remote` as `/dev/input/event1`;
+- it loads the four configured key bindings and enters proxy mode;
+- the `[irserv] starting` restart loop stops.
+
+This was a runtime-only validation, not a guest-image patch. The durable
+emulator fix requires enough EHCI USB device enumeration for the internal
+Bluetooth dongle to exist and trigger the stock module-loading path. A
+simple fake VID/PID is not sufficient if the driver expects actual USB
+transfers; the current minimal EHCI root-hub facade does not implement USB
+device enumeration at all.
