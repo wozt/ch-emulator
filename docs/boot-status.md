@@ -759,3 +759,55 @@ relocated `utpa2k.ko` copy can appear only after earlier page-cache copies
 have already been patched. Byte-per-word whole-RAM scanning every 50 ms was
 also measurably slowing boot. Validation of the panic bypass is still
 blocked behind the MMC root-device issue.
+
+## 2026-12-12 — Ethernet TX/RX and SSH validated end-to-end
+
+The earlier interpretation of the eMMC scan as a permanent post-CMD6 stall
+was wrong. With a longer trace the FCIE activity continues far beyond the
+apparent final `CMD6`: repeated `CMD23/CMD25/CMD18` sequences are ordinary
+block-device I/O rather than a tuning hang. The scan eventually exposes
+`mmcblk0`, the kernel mounts `/dev/mmcblk0p12`, userspace starts, and the
+patched customer hook reaches `dropbear starting`. The long boot time is
+therefore primarily an emulation-performance/boot-content problem, not a
+fatal MMC completion deadlock. The expected HS200 timing-table sectors
+134/135 are zero in `/tmp/emmc-debug.img`; whether rebuilding or absence of
+those tables contributes materially to the delay remains open.
+
+Two EMAC integration bugs were fixed before the successful validation:
+
+- the NIC client must be a real `NICState` allocated with `qemu_new_nic()`.
+  The first implementation used `NET_CLIENT_DRIVER_NIC` but allocated only
+  a plain `NetClientState`; the first slirp-delivered packet made core QEMU
+  read beyond that allocation in `qemu_get_nic()` and segfaulted;
+- short RX frames are padded before descriptor population because the
+  driver drops frames whose hardware-visible length (including the four
+  FCS bytes) is below 64 bytes.
+
+The experimental `CH_EMMC_ALWAYS_ACTIVE` semaphore probe was a dead end and
+was removed; it did not explain the apparent MMC stall and is not needed
+for this boot.
+
+Validation on `/tmp/emmc-debug.img` with `CH_EMAC_TRACE=1` and slirp
+`hostfwd=tcp::2222-:22`:
+
+- Linux probed the EMAC and userspace opened it: monitor state showed
+  `CTL=0x2c`, `CFG=0x843`, `RBQP=0x05600000`, `IMR=0xfdff1bca`, with TX
+  addresses in the driver bounce buffers around MIU0 `0x05680800+`;
+- the patched customer hook configured `eth0` statically before/around
+  dropbear startup;
+- a raw TCP connection to `127.0.0.1:2222` received the real guest banner
+  `SSH-2.0-dropbear_2024.86` repeatedly, not merely a slirp accept;
+- the trace showed bidirectional traffic: guest `tcr` writes and TX frames
+  to `52:55:0a:00:02:02`, slirp RX frames deposited in guest descriptors,
+  delayed-RX status reads, ISR handling, and descriptor index progression;
+- full key-authenticated SSH succeeded:
+  `ssh -i ~/.ssh/tv_chiq_key -p 2222 root@127.0.0.1` executed commands in
+  the emulated guest. The guest reported Linux `4.9.44+` and
+  `eth0 <BROADCAST,MULTICAST,UP,LOWER_UP>` with MAC `00:55:66:00:00:01`
+  and IPv4 `10.0.2.15/8`.
+
+This validates the fundamental MStar EMAC model, the Albany PHY responses,
+the TAR/TCR TX path, RX descriptor delivery, delayed RX interrupts, QEMU
+slirp integration, and SSH reachability. Remaining practical issue: the
+boot still takes many host minutes under TCG before userspace is ready,
+so iterative validation remains slow.

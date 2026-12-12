@@ -678,6 +678,52 @@ static void ch_sdio_update_irq(uint8_t *regs)
     }
 }
 
+/* Sparse instrumentation for the vendor eMMC lock/pad/clock path. The
+ * register writes themselves are backed by the generic RIU store, so without
+ * these transition logs a hang inside mstar_mci_set_ios() is indistinguishable
+ * from a semaphore deadlock. Enable with CH_MMC_HW_TRACE. */
+static void ch_mmc_hw_trace_write(uint8_t *regs, hwaddr offset, unsigned size)
+{
+    static const struct {
+        hwaddr off;
+        const char *name;
+    } simple[] = {
+        { 0x1430, "ckg_fcie_syn" },
+        { 0x1790, "ckg_fcie" },
+        { 0x3d3c, "chiptop_4f" },
+        { 0x3d40, "chiptop_50" },
+        { 0x3db8, "chiptop_6e" },
+        { 0x3dbc, "chiptop_6f" },
+        { 0x22261c, "fcie_func_ctl" },
+        { 0x22263c, "fcie_ddr_mode" },
+        { 0x222654, "fcie_test_mode" },
+        { 0x2226e0, "fcie_debug_bus0" },
+    };
+    static int enabled = -1;
+    unsigned i;
+
+    if (enabled < 0) {
+        enabled = getenv("CH_MMC_HW_TRACE") != NULL;
+    }
+    if (!enabled) {
+        return;
+    }
+    for (i = 0; i < ARRAY_SIZE(simple); i++) {
+        if (offset < simple[i].off + 2 && offset + size > simple[i].off) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-mmc-hw: %s=0x%04x (write off=0x%lx size=%u)\n",
+                          simple[i].name, ch_fcie_reg(regs, simple[i].off),
+                          (unsigned long)offset, size);
+        }
+    }
+    if (offset < 0x48000 && offset + size > 0x47e00) {
+        hwaddr first = offset > 0x47e00 ? offset : 0x47e00;
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-mmc-hw: emmcpll write off=0x%lx size=%u first=0x%lx\n",
+                      (unsigned long)offset, size, (unsigned long)first);
+    }
+}
+
 /* Transition-filtered timestamped trace for mmc-scan diagnosis: logs
  * accesses to the fcie completion/irq registers only when the value
  * changes or 5 host-seconds elapsed, so polling loops produce a sparse
@@ -756,6 +802,7 @@ static void ch_scan_trace(const char *tag, hwaddr offset, uint64_t value,
 typedef struct ChEmacState {
     NetClientState *nc;
     qemu_irq irq;
+    MemReentrancyGuard net_guard;
     uint32_t ctl, cfg, tar, tcr, tsr, rbqp, buff, rsr;
     uint32_t isr, imr, man, fra, rx_ok;
     uint32_t cfg2, cfg3, delay_status;
@@ -927,7 +974,7 @@ static ssize_t ch_emac_receive(NetClientState *nc, const uint8_t *buf,
 
 static NetClientInfo ch_emac_net_info = {
     .type = NET_CLIENT_DRIVER_NIC,
-    .size = sizeof(NetClientState),
+    .size = sizeof(NICState),
     .receive = ch_emac_receive,
 };
 
@@ -961,8 +1008,16 @@ static void ch_emac_init(void)
         ch_emac_reset();
         return;
     }
-    ch_emac.nc = qemu_new_net_client(&ch_emac_net_info, peer,
-                                     "ch-emac", "ch-emac0");
+    {
+        NICConf conf = {0};
+        NICState *nic;
+
+        conf.peers.ncs[0] = peer;
+        conf.peers.queues = 1;
+        nic = qemu_new_nic(&ch_emac_net_info, &conf, "ch-emac", "ch-emac0",
+                           &ch_emac.net_guard, NULL);
+        ch_emac.nc = qemu_get_queue(nic);
+    }
     qemu_log_mask(LOG_UNIMP, "ch-emac: attached to netdev %s\n", id);
     ch_emac_reset();
 }
@@ -1253,6 +1308,7 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         }
     }
     ch_riu_state_write(opaque, offset, value, size);
+    ch_mmc_hw_trace_write(regs, offset, size);
     ch_emac_write_adjust(regs, offset, value, size);
     /* GOP_INT writes: masking VS0 (bit0 set) acknowledges the emulated
      * vsync status bit so the driver's ClearIRQ sequence completes. */
