@@ -977,3 +977,44 @@ Bluetooth dongle to exist and trigger the stock module-loading path. A
 simple fake VID/PID is not sufficient if the driver expects actual USB
 transfers; the current minimal EHCI root-hub facade does not implement USB
 device enumeration at all.
+
+## 2026-12-12 — internal MT7668 USB enumeration reaches Bluetooth/uinput chain
+
+The stock Bluetooth initialization path now runs in the emulator. The RIU
+bridge no longer uses the small root-hub-only EHCI facade for the operational
+registers: it instantiates QEMU's real EHCI cores, translates the MStar
+byte-spread register layout onto those cores, and forwards the vendor USB
+IRQs. EHCI DMA is translated from MStar MIU0 bus addresses to CPU physical
+RAM (the DMA window is zero-based while CPU RAM starts at `0x20000000`).
+A minimal `usb-mt7668` device is attached behind the controller exposed to
+Linux as `Mstar-ehci-2` (UHC index 1).
+
+The device model is an enumeration/transport facade, not a WiFi or Bluetooth
+protocol implementation. Its descriptors expose the composite layout needed
+by stock software: Bluetooth HCI interface 0, SCO interface 1, and vendor
+wireless interface 2. The wireless interface includes the MT7668 endpoint
+layout documented in the datasheet, in particular bulk IN `0x84`, event IN
+`0x85`, and bulk OUT endpoints `0x04` through `0x09`. The missing `0x85`
+endpoint previously made `wlan_mt7668_usb.ko` panic in `glSetHifInfo()`.
+
+Validation on `/tmp/emmc-debug.img` showed the complete target chain:
+
+- `usb 1-1` enumerates as `0e8d:7668` on `Mstar-ehci-2`;
+- `/sys/bus/usb/devices/1-1/idVendor` and `idProduct` contain `0e8d` and
+  `7668`;
+- the WiFi driver no longer panics in `glSetHifInfo()`; it now exits its
+  probe path cleanly with `probe failed -5` because no wireless protocol
+  engine is emulated;
+- MountNotifier receives the interface uevents and runs the stock Ralink
+  Bluetooth initialization;
+- `bluetooth.ko`, `btmtk_usb.ko` and `uinput.ko` are loaded;
+- `irserv-remote` is created as a virtual input device and `irserv` enters
+  proxy mode with its four configured bindings instead of restarting in a
+  loop.
+
+The remaining USB functional gap is intentional: unknown vendor control
+requests and endpoint data are stalled. Consequently `btmtk_usb` reads chip
+id `ffffffff`, reports `Unknown chip`, and unbinds, while the WiFi driver
+cannot perform firmware/chip initialization. This is sufficient for the
+input/uinput dependency chain, but real Bluetooth pairing and WiFi still
+require a protocol-level MT7668 model or a pass-through device.

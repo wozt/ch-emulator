@@ -2,6 +2,9 @@
 #include "target/arm/internals.h"
 #include "sysemu/tcg.h"
 #include "net/net.h"
+#include "hw/usb.h"
+#include "hw/usb/hcd-ehci.h"
+#include "../usb/desc.h"
 
 void helper_rebuild_hflags_a64(CPUARMState *env, int el);
 
@@ -62,6 +65,219 @@ static void ch_m7322_kick_parked(void)
 }
 
 static QEMUTimer *ch_m7322_kick_timer;
+
+/* Minimal emulation of the internal MediaTek MT7668 USB combo dongle.
+ * This is intentionally a USB enumeration/transport facade, not a wireless
+ * or Bluetooth protocol implementation. Its descriptors match the stock
+ * device closely enough for usbcore to emit the interface uevents consumed
+ * by MStar MountNotifier: interface 0 is Bluetooth HCI, interface 1 carries
+ * the SCO alternate settings, and interface 2 is the vendor wireless
+ * function whose addition triggers the stock Bluetooth initialisation. */
+#define TYPE_USB_MT7668 "usb-mt7668"
+typedef struct ChMt7668State {
+    USBDevice dev;
+} ChMt7668State;
+OBJECT_DECLARE_SIMPLE_TYPE(ChMt7668State, USB_MT7668)
+
+enum {
+    CH_MT7668_STR_MANUFACTURER = 1,
+    CH_MT7668_STR_PRODUCT,
+    CH_MT7668_STR_SERIAL,
+};
+
+static const USBDescStrings ch_mt7668_strings = {
+    [CH_MT7668_STR_MANUFACTURER] = "MediaTek",
+    [CH_MT7668_STR_PRODUCT]      = "MT7668",
+    [CH_MT7668_STR_SERIAL]       = "000000000000",
+};
+
+static const USBDescIface ch_mt7668_ifaces[] = {
+    {
+        /* Bluetooth HCI command/event/ACL interface. */
+        .bInterfaceNumber    = 0,
+        .bAlternateSetting   = 0,
+        .bNumEndpoints       = 3,
+        .bInterfaceClass     = 0xe0,
+        .bInterfaceSubClass  = 0x01,
+        .bInterfaceProtocol  = 0x01,
+        .eps = (USBDescEndpoint[]) {
+            {
+                .bEndpointAddress = USB_DIR_IN | 0x01,
+                .bmAttributes     = USB_ENDPOINT_XFER_INT,
+                .wMaxPacketSize   = 16,
+                .bInterval        = 1,
+            }, {
+                .bEndpointAddress = USB_DIR_OUT | 0x02,
+                .bmAttributes     = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize   = 512,
+            }, {
+                .bEndpointAddress = USB_DIR_IN | 0x02,
+                .bmAttributes     = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize   = 512,
+            },
+        },
+    }, {
+        /* Bluetooth SCO interface, default altsetting. */
+        .bInterfaceNumber    = 1,
+        .bAlternateSetting   = 0,
+        .bNumEndpoints       = 0,
+        .bInterfaceClass     = 0xe0,
+        .bInterfaceSubClass  = 0x01,
+        .bInterfaceProtocol  = 0x01,
+    }, {
+        /* Altsetting 4 is the operating mode selected by btmtk_usb.ko. */
+        .bInterfaceNumber    = 1,
+        .bAlternateSetting   = 4,
+        .bNumEndpoints       = 2,
+        .bInterfaceClass     = 0xe0,
+        .bInterfaceSubClass  = 0x01,
+        .bInterfaceProtocol  = 0x01,
+        .eps = (USBDescEndpoint[]) {
+            {
+                .bEndpointAddress = USB_DIR_IN | 0x03,
+                .bmAttributes     = USB_ENDPOINT_XFER_ISOC,
+                .wMaxPacketSize   = 99,
+                .bInterval        = 1,
+            }, {
+                .bEndpointAddress = USB_DIR_OUT | 0x03,
+                .bmAttributes     = USB_ENDPOINT_XFER_ISOC,
+                .wMaxPacketSize   = 99,
+                .bInterval        = 1,
+            },
+        },
+    }, {
+        /* Wireless function. The stock MountNotifier event names 1-1:1.2.
+         * The MT7668 datasheet exposes six bulk OUT endpoints (4-9) and
+         * two IN endpoints (0x84 data, 0x85 event) for the WiFi function;
+         * the stock wlan driver panics if the event endpoint is absent. */
+        .bInterfaceNumber    = 2,
+        .bAlternateSetting   = 0,
+        .bNumEndpoints       = 8,
+        .bInterfaceClass     = 0xff,
+        .bInterfaceSubClass  = 0xff,
+        .bInterfaceProtocol  = 0xff,
+        .eps = (USBDescEndpoint[]) {
+            {
+                .bEndpointAddress = USB_DIR_IN | 0x04,
+                .bmAttributes     = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize   = 512,
+            }, {
+                .bEndpointAddress = USB_DIR_IN | 0x05,
+                .bmAttributes     = USB_ENDPOINT_XFER_INT,
+                .wMaxPacketSize   = 64,
+                .bInterval        = 1,
+            }, {
+                .bEndpointAddress = USB_DIR_OUT | 0x04,
+                .bmAttributes     = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize   = 512,
+            }, {
+                .bEndpointAddress = USB_DIR_OUT | 0x05,
+                .bmAttributes     = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize   = 512,
+            }, {
+                .bEndpointAddress = USB_DIR_OUT | 0x06,
+                .bmAttributes     = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize   = 512,
+            }, {
+                .bEndpointAddress = USB_DIR_OUT | 0x07,
+                .bmAttributes     = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize   = 512,
+            }, {
+                .bEndpointAddress = USB_DIR_OUT | 0x08,
+                .bmAttributes     = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize   = 512,
+            }, {
+                .bEndpointAddress = USB_DIR_OUT | 0x09,
+                .bmAttributes     = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize   = 512,
+            },
+        },
+    },
+};
+
+static const USBDescDevice ch_mt7668_device = {
+    .bcdUSB              = 0x0200,
+    .bDeviceClass        = 0xe0,
+    .bDeviceSubClass     = 0x01,
+    .bDeviceProtocol     = 0x01,
+    .bMaxPacketSize0     = 64,
+    .bNumConfigurations  = 1,
+    .confs = (USBDescConfig[]) {
+        {
+            .bNumInterfaces      = 3,
+            .bConfigurationValue = 1,
+            .bmAttributes        = USB_CFG_ATT_ONE,
+            .bMaxPower           = 250,
+            .nif                 = ARRAY_SIZE(ch_mt7668_ifaces),
+            .ifs                 = ch_mt7668_ifaces,
+        },
+    },
+};
+
+static const USBDesc ch_mt7668_desc = {
+    .id = {
+        .idVendor       = 0x0e8d,
+        .idProduct      = 0x7668,
+        .bcdDevice      = 0x0100,
+        .iManufacturer  = CH_MT7668_STR_MANUFACTURER,
+        .iProduct       = CH_MT7668_STR_PRODUCT,
+        .iSerialNumber  = CH_MT7668_STR_SERIAL,
+    },
+    .high = &ch_mt7668_device,
+    .str  = ch_mt7668_strings,
+};
+
+static void ch_mt7668_handle_control(USBDevice *dev, USBPacket *p,
+                                     int request, int value, int index,
+                                     int length, uint8_t *data)
+{
+    if (usb_desc_handle_control(dev, p, request, value, index,
+                                length, data) >= 0) {
+        return;
+    }
+    p->status = USB_RET_STALL;
+}
+
+static void ch_mt7668_handle_data(USBDevice *dev, USBPacket *p)
+{
+    /* No Bluetooth/WiFi protocol engine is emulated yet. STALL is a valid
+     * endpoint response and keeps probing drivers from waiting forever. */
+    p->status = USB_RET_STALL;
+}
+
+static void ch_mt7668_realize(USBDevice *dev, Error **errp)
+{
+    usb_desc_create_serial(dev);
+    usb_desc_init(dev);
+}
+
+static void ch_mt7668_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
+
+    uc->product_desc   = "MediaTek MT7668 USB combo dongle";
+    uc->usb_desc       = &ch_mt7668_desc;
+    uc->handle_control = ch_mt7668_handle_control;
+    uc->handle_data    = ch_mt7668_handle_data;
+    uc->handle_attach  = usb_desc_attach;
+    uc->realize        = ch_mt7668_realize;
+    dc->desc           = "MediaTek MT7668 USB Bluetooth/WiFi facade";
+}
+
+static const TypeInfo ch_mt7668_info = {
+    .name          = TYPE_USB_MT7668,
+    .parent        = TYPE_USB_DEVICE,
+    .instance_size = sizeof(ChMt7668State),
+    .class_init    = ch_mt7668_class_init,
+};
+
+static void ch_mt7668_register_types(void)
+{
+    type_register_static(&ch_mt7668_info);
+}
+
+type_init(ch_mt7668_register_types)
 
 /* BL31 secondary-release bridge. The primary CPU releases secondary cores
  * by writing {target_pc, 0xfac0|cpuid} into the MCT mailbox (MCT pointer in
@@ -837,6 +1053,12 @@ static const uint32_t ch_ehci_uhc_bases[] = {
 #define CH_EHCI_CMD_RESET BIT(1)
 #define CH_EHCI_STS_HALT  BIT(12)
 
+/* QEMU models the four independent EHCI cores, but their MMIO regions are
+ * deliberately not mapped into the system bus: MStar exposes them through
+ * the byte-spread RIU layout instead. The RIU accessors below translate
+ * that layout and dispatch the equivalent logical EHCI register access. */
+static EHCIState *ch_ehci_states[ARRAY_SIZE(ch_ehci_uhc_bases)];
+
 static int ch_ehci_port_index(hwaddr offset)
 {
     for (unsigned i = 0; i < ARRAY_SIZE(ch_ehci_uhc_bases); i++) {
@@ -860,6 +1082,274 @@ static uint32_t ch_ehci_read32(const uint8_t *regs, hwaddr p)
 {
     return (ch_le32(regs + p) & 0xffff) |
            ((ch_le32(regs + p + 4) & 0xffff) << 16);
+}
+
+static uint64_t ch_ehci_dma_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint64_t value = 0;
+
+    /* The MStar USB engine presents MIU0 bus addresses. Convert them back
+     * to CPU physical addresses by adding the DRAM base. */
+    address_space_rw(&address_space_memory, addr + 0x20000000ULL,
+                     MEMTXATTRS_UNSPECIFIED, (uint8_t *)&value, size, false);
+    return value;
+}
+
+static void ch_ehci_dma_write(void *opaque, hwaddr addr, uint64_t value,
+                              unsigned size)
+{
+    address_space_rw(&address_space_memory, addr + 0x20000000ULL,
+                     MEMTXATTRS_UNSPECIFIED, (uint8_t *)&value, size, true);
+}
+
+static const MemoryRegionOps ch_ehci_dma_ops = {
+    .read = ch_ehci_dma_read,
+    .write = ch_ehci_dma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+};
+
+/* Translate one physical half-register access in the MStar spread layout.
+ * The vendor accessor performs one 32-bit access at doubled logical offset
+ * for the low 16 bits and another four bytes later for the high 16 bits.
+ * Return the logical EHCI byte offset and which half this access carries. */
+static bool ch_ehci_translate(hwaddr offset, unsigned size, int *index,
+                              uint32_t *logical, bool *high)
+{
+    int idx = ch_ehci_port_index(offset);
+    hwaddr rel;
+
+    if (idx < 0 || size != 4 || !ch_ehci_states[idx]) {
+        return false;
+    }
+    rel = offset - ch_ehci_uhc_bases[idx];
+    if (rel >= 0x100 || (rel & 3)) {
+        return false;
+    }
+
+    *index = idx;
+    *high = rel & 4;
+    *logical = (uint32_t)((rel & ~4ULL) >> 1);
+    return true;
+}
+
+/* Map the MStar logical operational layout onto QEMU's standard EHCI
+ * register regions. The first six operational registers are architecturally
+ * compatible, but MStar moves CONFIGFLAG to logical 0x1c and PORTSC to
+ * logical 0x30 (instead of 0x40/0x44 in the EHCI specification). */
+static bool ch_ehci_qemu_region(EHCIState *ehci, uint32_t logical,
+                                MemoryRegion **mr, hwaddr *addr)
+{
+    if (logical < 0x10) {
+        *mr = &ehci->mem_caps;
+        *addr = logical;
+        return true;
+    }
+    if (logical >= 0x10 && logical < 0x2c) {
+        *mr = &ehci->mem_opreg;
+        *addr = logical - 0x10;
+        return true;
+    }
+    if (logical == 0x2c) {
+        *mr = &ehci->mem_opreg;
+        *addr = 0x40 - 0x10;
+        return true;
+    }
+    if (logical == 0x30) {
+        *mr = &ehci->mem_ports;
+        *addr = 0;
+        return true;
+    }
+    return false;
+}
+
+/* Decode the byte-lane form used by the vendor hcd_readb/hcd_writeb
+ * helpers. A logical 32-bit register occupies an eight-byte physical group:
+ * bytes 0/1 of the low half at offsets 0/1, and bytes 2/3 of the logical
+ * word as bytes 0/1 of the high half at offsets 4/5. The upper two bytes of
+ * each physical half-slot are padding. */
+static bool ch_ehci_byte_translate(hwaddr offset, int *index,
+                                   uint32_t *logical, unsigned *shift,
+                                   bool *padding)
+{
+    int idx = ch_ehci_port_index(offset);
+    hwaddr rel;
+    unsigned lane;
+
+    if (idx < 0 || !ch_ehci_states[idx]) {
+        return false;
+    }
+    rel = offset - ch_ehci_uhc_bases[idx];
+    if (rel >= 0x100) {
+        return false;
+    }
+
+    lane = rel & 3;
+    *index = idx;
+    *logical = (uint32_t)((rel & ~7ULL) >> 1);
+    *shift = ((rel & 4) ? 16 : 0) + lane * 8;
+    *padding = lane >= 2;
+    return true;
+}
+
+static uint32_t ch_ehci_logical_read(int idx, uint32_t logical,
+                                     const uint8_t *regs)
+{
+    MemoryRegion *mr;
+    hwaddr addr;
+    uint64_t qv = 0;
+    uint32_t v;
+
+    if (ch_ehci_qemu_region(ch_ehci_states[idx], logical, &mr, &addr)) {
+        if (memory_region_dispatch_read(mr, addr, &qv,
+                                        size_memop(4) | MO_LE,
+                                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            qv = 0;
+        }
+        return (uint32_t)qv;
+    }
+
+    v = ch_ehci_read32(regs, ch_ehci_phys(ch_ehci_uhc_bases[idx], logical));
+    /* BMCS is a MStar bus-monitor/status register at logical 0x40
+     * (0x10 bytes of operational-register base plus its 0x30-byte
+     * struct offset). Bits 10:9 encode the attached port speed; report
+     * high speed when QEMU's PORTSC shows an enabled high-speed device. */
+    if (logical == 0x40) {
+        uint64_t portsc = 0;
+        memory_region_dispatch_read(&ch_ehci_states[idx]->mem_ports, 0,
+                                    &portsc, size_memop(4) | MO_LE,
+                                    MEMTXATTRS_UNSPECIFIED);
+        v &= ~(3U << 9);
+        if ((portsc & 0x5) == 0x5) { /* CONNECT | PE */
+            v |= 2U << 9;
+        }
+    }
+    return v;
+}
+
+static void ch_ehci_logical_write(int idx, uint32_t logical,
+                                  uint8_t *regs, uint32_t nv)
+{
+    MemoryRegion *mr;
+    hwaddr addr;
+
+    if (ch_ehci_qemu_region(ch_ehci_states[idx], logical, &mr, &addr)) {
+        memory_region_dispatch_write(mr, addr, nv, size_memop(4) | MO_LE,
+                                     MEMTXATTRS_UNSPECIFIED);
+        return;
+    }
+
+    {
+        hwaddr phys = ch_ehci_phys(ch_ehci_uhc_bases[idx], logical);
+        ch_st32(regs + phys, nv & 0xffff);
+        ch_st32(regs + phys + 4, nv >> 16);
+    }
+}
+
+static bool ch_ehci_mmio_read(hwaddr offset, unsigned size,
+                              const uint8_t *regs, uint64_t *out)
+{
+    int idx;
+    uint32_t logical, v = 0;
+    bool high;
+
+    if (size == 1) {
+        unsigned shift;
+        bool padding;
+
+        if (!ch_ehci_byte_translate(offset, &idx, &logical, &shift, &padding)) {
+            return false;
+        }
+        if (padding) {
+            *out = 0;
+        } else {
+            v = ch_ehci_logical_read(idx, logical, regs);
+            *out = (v >> shift) & 0xff;
+        }
+        if (getenv("CH_USB_TRACE")) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-ehci: read8 uhc%d logical=0x%x shift=%u phys=0x%x value=0x%x raw=0x%x\n",
+                          idx, logical, shift, (unsigned)offset,
+                          (unsigned)*out, v);
+        }
+        return true;
+    }
+
+    if (!ch_ehci_translate(offset, size, &idx, &logical, &high)) {
+        return false;
+    }
+    v = ch_ehci_logical_read(idx, logical, regs);
+
+    *out = high ? (v >> 16) : (v & 0xffff);
+    if (getenv("CH_USB_TRACE")) {
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-ehci: read uhc%d logical=0x%x half=%u phys=0x%x value=0x%x raw=0x%x\n",
+                      idx, logical, high, (unsigned)offset,
+                      (unsigned)*out, v);
+    }
+    return true;
+}
+
+static bool ch_ehci_mmio_write(hwaddr offset, unsigned size,
+                               uint8_t *regs, uint64_t value)
+{
+    int idx;
+    uint32_t logical, cur = 0, nv;
+    bool high;
+    uint64_t qv = 0;
+    MemoryRegion *mr;
+    hwaddr addr;
+
+    if (size == 1) {
+        unsigned shift;
+        bool padding;
+        uint32_t mask;
+
+        if (!ch_ehci_byte_translate(offset, &idx, &logical, &shift, &padding)) {
+            return false;
+        }
+        if (!padding) {
+            cur = ch_ehci_logical_read(idx, logical, regs);
+            mask = 0xffU << shift;
+            nv = (cur & ~mask) | (((uint32_t)value & 0xff) << shift);
+            ch_ehci_logical_write(idx, logical, regs, nv);
+        }
+        if (getenv("CH_USB_TRACE")) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-ehci: write8 uhc%d logical=0x%x shift=%u phys=0x%x byte=0x%x\n",
+                          idx, logical, shift, (unsigned)offset,
+                          (unsigned)value & 0xff);
+        }
+        return true;
+    }
+
+    if (!ch_ehci_translate(offset, size, &idx, &logical, &high)) {
+        return false;
+    }
+
+    if (ch_ehci_qemu_region(ch_ehci_states[idx], logical, &mr, &addr) &&
+            memory_region_dispatch_read(mr, addr, &qv, size_memop(4) | MO_LE,
+                                        MEMTXATTRS_UNSPECIFIED) == MEMTX_OK) {
+        cur = (uint32_t)qv;
+    } else if (!ch_ehci_qemu_region(ch_ehci_states[idx], logical, &mr, &addr)) {
+        cur = ch_ehci_logical_read(idx, logical, regs);
+    }
+    if (high) {
+        nv = (cur & 0xffff) | (((uint32_t)value & 0xffff) << 16);
+    } else {
+        nv = (cur & 0xffff0000) | ((uint32_t)value & 0xffff);
+    }
+    ch_ehci_logical_write(idx, logical, regs, nv);
+    if (getenv("CH_USB_TRACE")) {
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-ehci: write uhc%d logical=0x%x half=%u phys=0x%x halfval=0x%x merged=0x%x\n",
+                      idx, logical, high, (unsigned)offset,
+                      (unsigned)value & 0xffff, nv);
+    }
+    return true;
 }
 
 static uint32_t ch_emac_xiu16_read(uint8_t *regs, uint32_t logical)
@@ -1338,6 +1828,9 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
             qemu_set_irq(ch_ir_irq, 0);
         }
     }
+    if (ch_ehci_mmio_write(offset, size, opaque, value)) {
+        return;
+    }
     ch_riu_state_write(opaque, offset, value, size);
     /* Audio SE IDMA control byte (bank 0x11 register 0x2a80, physical
      * RIU byte 0x1F225500). Bits 3/4 are write-to-start transfer controls;
@@ -1773,7 +2266,12 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
     }
 
     uint8_t *regs = opaque;
-    uint64_t value = ch_riu_state_read(opaque, offset, size);
+    uint64_t value;
+
+    if (ch_ehci_mmio_read(offset, size, regs, &value)) {
+        return value;
+    }
+    value = ch_riu_state_read(opaque, offset, size);
 
     value = ch_emac_read_adjust(regs, offset, size, value);
 
@@ -2259,6 +2757,19 @@ static void ch_m7322_start(MachineState *ms)
     arm_cpu_force_aarch32_reset = !getenv("CH_AARCH64_RESET");
     ch_emmc_open();
     ch_boot_window_init(ms);
+    /* USB DMA uses MStar MIU bus addresses (CPU physical minus the MIU0
+     * base). Prepare a private zero-based RAM view before ms->ram is
+     * mapped into the CPU address space; creating the alias afterwards
+     * would inherit the CPU mapping offset and lose the translation. */
+    MemoryRegion *ehci_dma_root = g_new0(MemoryRegion, 1);
+    MemoryRegion *ehci_dma_miu0 = g_new0(MemoryRegion, 1);
+    AddressSpace *ehci_dma_as = g_new0(AddressSpace, 1);
+    memory_region_init(ehci_dma_root, OBJECT(ms), "ch-ehci-dma-root",
+                       ms->ram_size);
+    memory_region_init_io(ehci_dma_miu0, OBJECT(ms), &ch_ehci_dma_ops,
+                          NULL, "ch-ehci-dma-miu0", ms->ram_size);
+    memory_region_add_subregion(ehci_dma_root, 0, ehci_dma_miu0);
+    address_space_init(ehci_dma_as, ehci_dma_root, "ch-ehci-dma");
     /* The M7322 boots as a cluster: CPU0 runs the secure monitor
      * (armfw/BL31 command loop) while the remaining cores carry the
      * normal-world boot and issue mailbox requests. Honour -smp. */
@@ -2317,6 +2828,32 @@ static void ch_m7322_start(MachineState *ms)
     ch_sdio_irq = qdev_get_gpio_in(gic, CH_SDIO_GIC_INPUT);
     ch_emac.irq = qdev_get_gpio_in(gic, 41 - GIC_INTERNAL);
     ch_emac_init();
+
+    /* Instantiate QEMU's real EHCI cores without mapping their MMIO into
+     * the system bus. The RIU bridge above translates the MStar spread
+     * register layout and forwards accesses to these cores. USB interrupt
+     * numbers are the vendor DTS Linux IRQ numbers for UHC0..UHC3. */
+    {
+        static const int usb_irqs[] = { 39, 65, 68, 94 };
+        /* Linux programs EHCI DMA pointers in the MStar MIU bus-address
+         * space. For MIU0 those addresses are the CPU physical address
+         * minus the DRAM base (0x20000000): the queue head observed at
+         * bus 0x37c41000 is really CPU RAM at 0x57c41000. */
+        {
+            for (unsigned i = 0; i < ARRAY_SIZE(ch_ehci_states); i++) {
+                DeviceState *usb = qdev_new(TYPE_NPCM7XX_EHCI);
+                sysbus_realize_and_unref(SYS_BUS_DEVICE(usb), &error_fatal);
+                SYS_BUS_EHCI(usb)->ehci.as = ehci_dma_as;
+                sysbus_connect_irq(SYS_BUS_DEVICE(usb), 0,
+                                   qdev_get_gpio_in(gic,
+                                                    usb_irqs[i] - GIC_INTERNAL));
+                ch_ehci_states[i] = &SYS_BUS_EHCI(usb)->ehci;
+            }
+        }
+        /* On the stock TV the internal MT7668 combo dongle is wired behind
+         * the controller exposed to Linux as Mstar-ehci-2 (UHC index 1). */
+        usb_create_simple(&ch_ehci_states[1]->bus, TYPE_USB_MT7668);
+    }
 
     /* The M7322 kernel still probes a legacy ARM SCU-compatible block at
      * physical 0x16004000 through its static PERI mapping (virtual
