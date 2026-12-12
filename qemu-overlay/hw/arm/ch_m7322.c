@@ -432,47 +432,46 @@ static void ch_audio_shm_poll(void)
      * into `cmp r2, r2` (02 00 52 e1), which makes the deliberate kernel
      * panic unreachable. Same technique as CH_PATCH_AUTH; the audio DSP
      * itself remains unemulated. Disable with CH_NO_AUDIO_PATCH=1. */
-    static int audio_patch_done;
     const char *penv = getenv("CH_NO_AUDIO_PATCH");
 
-    if (!audio_patch_done && ch_miu0_host && !(penv && strcmp(penv, "0"))) {
+    if (ch_miu0_host && !(penv && strcmp(penv, "0"))) {
         static const uint8_t sig[4] = { 0x95, 0x2f, 0x0d, 0xe3 };
         static const uint8_t cmp[4] = { 0x02, 0x00, 0x53, 0xe1 };
         static uint64_t scan_pos;
-        static int patched_in_pass;
         uint64_t end = ch_miu0_host_size - 0x20;
         uint64_t chunk_end = scan_pos + 0x4000000;
-        uint64_t off;
+        uint64_t pos = scan_pos;
 
         if (chunk_end > end) {
             chunk_end = end;
         }
-        /* Patch every match, not just the first one: the rootfs copy of
-         * utpa2k.ko often sits in page cache before the relocated module
-         * text, and patching only that first copy leaves the executing
-         * function untouched (the panic still fires). */
-        for (off = scan_pos; off < chunk_end; off += 4) {
-            uint8_t *p = ch_miu0_host + off;
-            if (!memcmp(p, sig, 4) && !memcmp(p + 0x14, cmp, 4)) {
-                p[0x14 + 2] = 0x52;
-                patched_in_pass++;
+        /* Patch every match in every pass. The rootfs copy of utpa2k.ko
+         * often sits in page cache before the relocated module text, and
+         * the executing copy can be created only after that first copy has
+         * been seen. Stopping after the first successful pass therefore
+         * still leaves the executing function unpatched. Use memchr for the
+         * first immediate byte: a byte-per-word scalar scan of all RAM in
+         * every 50 ms poll measurably slows the emulated boot. */
+        while (pos < chunk_end) {
+            uint8_t *hit = memchr(ch_miu0_host + pos, sig[0], chunk_end - pos);
+            uint64_t off;
+            if (!hit) {
+                break;
+            }
+            off = hit - ch_miu0_host;
+            if (!(off & 3) && off + 0x18 <= end &&
+                !memcmp(hit + 1, sig + 1, 3) &&
+                !memcmp(hit + 0x14, cmp, 4)) {
+                hit[0x14 + 2] = 0x52;
                 qemu_log_mask(LOG_UNIMP,
                               "ch-audio: CheckVersionInfo patched at 0x%llx"
                               " (DSP version panic bypassed)\n",
                               (unsigned long long)(0x20000000ULL + off));
             }
+            pos = off + 1;
         }
-        scan_pos = off;
+        scan_pos = chunk_end;
         if (scan_pos >= end) {
-            /* Keep scanning while no utpa2k copy has ever been seen (the
-             * module is loaded late in userspace). Once a pass has patched
-             * at least one copy, completing that pass is enough: every copy
-             * present in RAM has been rewritten, and rewritten copies no
-             * longer match the cmp r3 pattern if the scan repeats. */
-            if (patched_in_pass) {
-                audio_patch_done = 1;
-            }
-            patched_in_pass = 0;
             scan_pos = 0;
         }
     }
@@ -666,6 +665,16 @@ static void ch_fcie_update_irq(uint8_t *regs)
     if (ch_fcie_irq) {
         qemu_set_irq(ch_fcie_irq,
                      !!(ch_fcie_events(regs) & ch_fcie_int_enable(regs)));
+    }
+}
+
+static void ch_sdio_update_irq(uint8_t *regs)
+{
+    uint16_t events = ch_fcie_reg(regs, 0x241e00);
+    uint16_t enable = ch_fcie_reg(regs, 0x241e04);
+
+    if (ch_sdio_irq) {
+        qemu_set_irq(ch_sdio_irq, !!(events & enable));
     }
 }
 
@@ -1353,9 +1362,7 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
             ctrl &= ~0x40;
             regs[0x241e30] = ctrl;
             regs[0x241e30 + 1] = ctrl >> 8;
-            if ((ch_fcie_reg(regs, 0x241e04) & 0x02) && ch_sdio_irq) {
-                qemu_irq_pulse(ch_sdio_irq);
-            }
+            ch_sdio_update_irq(regs);
         }
     }
     /* M7322 DVFS analog-misc LPF handshake. MHalDvfsCpuClockAdjustment()
@@ -1579,6 +1586,7 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
         ch_fcie_command(regs);
     }
     ch_fcie_update_irq(regs);
+    ch_sdio_update_irq(regs);
     if (offset <= CH_MIU_FIRE && offset + size > CH_MIU_FIRE) {
         if (regs[CH_MIU_FIRE] & 1) {
             regs[CH_MIU_DONE + 1] |= 0x10;
@@ -1872,6 +1880,10 @@ void ch_m7322_reset(void *opaque)
     ch_jpeg_reset();
     ch_ge_reset();
     regs[CH_FCIE_RST] = 1;
+    /* The synthetic eMMC never holds DAT0 busy. BIT_SD_CARD_D0_ST is bit8
+     * of FCIE_SD_STATUS (the low bit of the high byte); without it the
+     * Linux driver's post-CMD6 WaitD0High loop never completes. */
+    regs[CH_FCIE_SD_STATUS + 1] |= 1;
     ch_fcie_reset_state();
     ch_sha_reset_state(regs);
     ch_rsa_reset(regs);

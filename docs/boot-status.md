@@ -727,3 +727,35 @@ found in a complete RAM pass and keeps scanning until at least one utpa2k
 copy has appeared (the module is loaded late in userspace). Rebuilt but not
 yet validated to SSH because the test boot was still inside the known
 pre-userspace stall when stopped.
+
+## 2026-12-12 — SDIO IRQ and eMMC scan narrowing
+
+Debug boot with `initcall_debug ignore_loglevel` shows that the empty SDIO
+slot scan was a real emulator bug, not harmless noise: command completion
+set `SDIO MIE_EVENT bit1`, but the IRQ was delivered with `qemu_irq_pulse`.
+As documented for this TCG machine, pulse IRQs are invisible because raise
+and lower occur in the same event-loop cycle. The Linux handler therefore
+never ran and the vendor driver timed out repeatedly with
+`wait sdio mie evnet ... event=0000`. The SDIO interrupt is now level-held
+from `(MIE_EVENT & MIE_INT_EN) != 0`; the timeouts disappear and empty-slot
+probe errors become fast `Err 16h` no-card responses.
+
+The remaining root-device stall is narrower than previously documented:
+FCIE commands do appear early and reach `CMD0/CMD1/CMD2/CMD3/CMD9/CMD7`,
+EXT_CSD DMA (`CMD8`), then `CMD6` writes for EXT_CSD[175], [34] and [185].
+After the final `EXT_CSD[185] 0x01 -> 0x01` the FCIE trace stops. This is
+not “no scan at all”; the scan or vendor clock/pad transition reaches the
+high-speed mode switch and then stalls before the next data command.
+`mstar_mci_set_ios()` and the pad/clock/timing path are the current prime
+suspects. A secondary missing-hardware bit was fixed meanwhile: the
+synthetic eMMC now reports DAT0 high (`FCIE_SD_STATUS bit8`) because the
+card never holds DAT0 busy. That bit is required by the vendor driver's
+`eMMC_FCIE_WaitD0High()` loops, but the first test still stops at the same
+post-CMD6 point, so at least one further clock/pad-model piece is missing.
+
+The audio scanner was further corrected after the previous commit: it now
+uses `memchr` and keeps scanning continuously, because the executable
+relocated `utpa2k.ko` copy can appear only after earlier page-cache copies
+have already been patched. Byte-per-word whole-RAM scanning every 50 ms was
+also measurably slowing boot. Validation of the panic bypass is still
+blocked behind the MMC root-device issue.
