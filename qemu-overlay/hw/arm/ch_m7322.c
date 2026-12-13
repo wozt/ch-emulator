@@ -75,8 +75,11 @@ static QEMUTimer *ch_m7322_kick_timer;
  * function whose addition triggers the stock Bluetooth initialisation. */
 #define TYPE_USB_MT7668 "usb-mt7668"
 #define CH_MT7668_INTR_QUEUE_LEN 8
-#define CH_MT7668_INTR_EVENT_MAX 128
+#define CH_MT7668_INTR_EVENT_MAX 260
 #define CH_MT7668_CTRL_EVENT_MAX 128
+#define CH_MT7668_ACL_QUEUE_LEN 8
+#define CH_MT7668_ACL_PACKET_MAX 1024
+#define CH_MT7668_L2CAP_CHANNELS 4
 #define CH_MT7668_WIFI_QUEUE_LEN 16
 #define CH_MT7668_WIFI_EVENT_MAX 80
 #define CH_MT7668_REG_COUNT 32
@@ -106,7 +109,7 @@ typedef struct ChMt7668State {
     uint8_t ctrl_event[CH_MT7668_CTRL_EVENT_MAX];
     unsigned ctrl_event_len;
     uint8_t intr_queue[CH_MT7668_INTR_QUEUE_LEN][CH_MT7668_INTR_EVENT_MAX];
-    uint8_t intr_len[CH_MT7668_INTR_QUEUE_LEN];
+    uint16_t intr_len[CH_MT7668_INTR_QUEUE_LEN];
     unsigned intr_head;
     unsigned intr_count;
     uint8_t wifi_queue[CH_MT7668_WIFI_QUEUE_LEN][CH_MT7668_WIFI_EVENT_MAX];
@@ -114,6 +117,28 @@ typedef struct ChMt7668State {
     unsigned wifi_head;
     unsigned wifi_count;
     bool bt_powered;
+    uint8_t inquiry_mode;
+    bool acl_connected;
+    uint16_t acl_handle;
+    uint8_t acl_bdaddr[6];
+    uint8_t remote_ext_page;
+    uint8_t acl_rx_queue[CH_MT7668_ACL_QUEUE_LEN][CH_MT7668_ACL_PACKET_MAX];
+    uint16_t acl_rx_len[CH_MT7668_ACL_QUEUE_LEN];
+    unsigned acl_rx_head;
+    unsigned acl_rx_count;
+    uint16_t l2cap_next_cid;
+    uint16_t hid_control_remote_cid;
+    uint16_t hid_interrupt_remote_cid;
+    bool hid_input_armed;
+    unsigned hid_key_phase;
+    unsigned hid_key_count;
+    QEMUTimer *hid_timer;
+    struct {
+        bool used;
+        uint16_t psm;
+        uint16_t local_cid;
+        uint16_t remote_cid;
+    } l2cap[CH_MT7668_L2CAP_CHANNELS];
     bool wifi_powered;
     uint32_t wifi_ready_bits;
     struct {
@@ -366,6 +391,15 @@ static void ch_mt7668_queue_intr(ChMt7668State *s,
     memcpy(s->intr_queue[slot], event, len);
     s->intr_len[slot] = len;
     s->intr_count++;
+    if (ch_mt7668_trace_enabled()) {
+        qemu_log_mask(LOG_UNIMP,
+                      "usb-mt7668: hci evt len=%u queued=%u data=",
+                      len, s->intr_count);
+        for (unsigned i = 0; i < len && i < 24; i++) {
+            qemu_log_mask(LOG_UNIMP, "%02x", event[i]);
+        }
+        qemu_log_mask(LOG_UNIMP, "\n");
+    }
 }
 
 /* Minimal WMT responder used during the stock btmtk_usb probe. The facade
@@ -458,6 +492,679 @@ static void ch_mt7668_queue_hci_event(ChMt7668State *s,
     ch_mt7668_queue_intr(s, event, len);
 }
 
+static void ch_mt7668_queue_peer_event(ChMt7668State *s, uint8_t code,
+                                       uint8_t status)
+{
+    uint8_t event[260] = { 0 };
+    const uint8_t *bdaddr = s->acl_bdaddr;
+    uint16_t handle = s->acl_handle;
+
+    event[0] = code;
+    switch (code) {
+    case 0x03: /* Connection Complete */
+        event[1] = 11;
+        event[2] = status;
+        event[3] = handle & 0xff;
+        event[4] = handle >> 8;
+        memcpy(event + 5, bdaddr, 6);
+        event[11] = 1; /* ACL */
+        event[12] = 0; /* encryption disabled */
+        ch_mt7668_queue_hci_event(s, event, 13);
+        break;
+    case 0x05: /* Disconnection Complete */
+        event[1] = 4;
+        event[2] = status;
+        event[3] = handle & 0xff;
+        event[4] = handle >> 8;
+        event[5] = 0x13; /* remote user terminated connection */
+        ch_mt7668_queue_hci_event(s, event, 6);
+        break;
+    case 0x06: /* Authentication Complete */
+    case 0x30: /* Key Refresh Complete */
+        event[1] = 3;
+        event[2] = status;
+        event[3] = handle & 0xff;
+        event[4] = handle >> 8;
+        ch_mt7668_queue_hci_event(s, event, 5);
+        break;
+    case 0x07: { /* Remote Name Request Complete */
+        static const char name[] = "MTKRC";
+        event[1] = 255;
+        event[2] = status;
+        memcpy(event + 3, bdaddr, 6);
+        memcpy(event + 9, name, sizeof(name));
+        ch_mt7668_queue_hci_event(s, event, 257);
+        break;
+    }
+    case 0x08: /* Encryption Change */
+        event[1] = 4;
+        event[2] = status;
+        event[3] = handle & 0xff;
+        event[4] = handle >> 8;
+        event[5] = 1; /* link-level encryption on */
+        ch_mt7668_queue_hci_event(s, event, 6);
+        break;
+    case 0x0b: { /* Remote Supported Features Complete */
+        static const uint8_t features[8] = {
+            0xbf, 0xff, 0x8f, 0xfe, 0xdb, 0xff, 0x7b, 0x87
+        };
+        event[1] = 11;
+        event[2] = status;
+        event[3] = handle & 0xff;
+        event[4] = handle >> 8;
+        memcpy(event + 5, features, sizeof(features));
+        ch_mt7668_queue_hci_event(s, event, 13);
+        break;
+    }
+    case 0x0c: /* Remote Version Information Complete */
+        event[1] = 8;
+        event[2] = status;
+        event[3] = handle & 0xff;
+        event[4] = handle >> 8;
+        event[5] = 9;      /* Bluetooth 5.1 */
+        event[6] = 0xe5;   /* MediaTek */
+        event[7] = 0x02;
+        event[8] = 1;
+        event[9] = 0;
+        ch_mt7668_queue_hci_event(s, event, 10);
+        break;
+    case 0x17: /* Link Key Request */
+        event[1] = 6;
+        memcpy(event + 2, bdaddr, 6);
+        ch_mt7668_queue_hci_event(s, event, 8);
+        break;
+    case 0x18: { /* Link Key Notification */
+        event[1] = 23;
+        memcpy(event + 2, bdaddr, 6);
+        for (unsigned i = 0; i < 16; i++) {
+            event[8 + i] = 0x40 + i;
+        }
+        event[24] = 5; /* authenticated combination key */
+        ch_mt7668_queue_hci_event(s, event, 25);
+        break;
+    }
+    case 0x1d: /* Packet Type Change */
+        event[1] = 5;
+        event[2] = status;
+        event[3] = handle & 0xff;
+        event[4] = handle >> 8;
+        event[5] = 0x18;
+        event[6] = 0xcc;
+        ch_mt7668_queue_hci_event(s, event, 7);
+        break;
+    case 0x1c: /* Read Clock Offset Complete */
+        event[1] = 5;
+        event[2] = status;
+        event[3] = handle & 0xff;
+        event[4] = handle >> 8;
+        event[5] = 0;
+        event[6] = 0;
+        ch_mt7668_queue_hci_event(s, event, 7);
+        break;
+    case 0x23: { /* Remote Extended Features Complete */
+        static const uint8_t features[8] = {
+            0xbf, 0xff, 0x8f, 0xfe, 0xdb, 0xff, 0x7b, 0x87
+        };
+        uint8_t page_features[8] = { 0 };
+        event[1] = 13;
+        event[2] = status;
+        event[3] = handle & 0xff;
+        event[4] = handle >> 8;
+        event[5] = s->remote_ext_page;
+        event[6] = 1;
+        if (s->remote_ext_page == 0) {
+            memcpy(page_features, features, sizeof(page_features));
+        } else if (s->remote_ext_page == 1) {
+            page_features[0] = 0x01; /* Secure Simple Pairing host support */
+        }
+        memcpy(event + 7, page_features, sizeof(page_features));
+        ch_mt7668_queue_hci_event(s, event, 15);
+        break;
+    }
+    case 0x31: /* IO Capability Request */
+        event[1] = 6;
+        memcpy(event + 2, bdaddr, 6);
+        ch_mt7668_queue_hci_event(s, event, 8);
+        break;
+    case 0x32: /* IO Capability Response: no input/no output. */
+        event[1] = 9;
+        memcpy(event + 2, bdaddr, 6);
+        event[8] = 0; /* DisplayYesNo */
+        event[9] = 0; /* no OOB data */
+        event[10] = 3; /* bonding with MITM protection required */
+        ch_mt7668_queue_hci_event(s, event, 11);
+        break;
+    case 0x33: /* User Confirmation Request: numeric comparison value 000000. */
+        event[1] = 10;
+        memcpy(event + 2, bdaddr, 6);
+        event[8] = 0;
+        event[9] = 0;
+        event[10] = 0;
+        event[11] = 0;
+        ch_mt7668_queue_hci_event(s, event, 12);
+        break;
+    case 0x36: /* Simple Pairing Complete */
+        event[1] = 7;
+        event[2] = status;
+        memcpy(event + 3, bdaddr, 6);
+        ch_mt7668_queue_hci_event(s, event, 9);
+        break;
+    }
+}
+
+static void ch_mt7668_queue_acl_frame(ChMt7668State *s, uint16_t cid,
+                                      const uint8_t *payload, unsigned len)
+{
+    uint8_t frame[CH_MT7668_ACL_PACKET_MAX] = { 0 };
+    unsigned total = 4 + 4 + len;
+    unsigned slot;
+    uint16_t handle_flags = (s->acl_handle & 0x0fff) | 0x2000;
+
+    if (!s->acl_connected || total > sizeof(frame) ||
+            s->acl_rx_count == CH_MT7668_ACL_QUEUE_LEN) {
+        return;
+    }
+    frame[0] = handle_flags & 0xff;
+    frame[1] = handle_flags >> 8;
+    frame[2] = (len + 4) & 0xff;
+    frame[3] = (len + 4) >> 8;
+    frame[4] = len & 0xff;
+    frame[5] = len >> 8;
+    frame[6] = cid & 0xff;
+    frame[7] = cid >> 8;
+    memcpy(frame + 8, payload, len);
+
+    slot = (s->acl_rx_head + s->acl_rx_count) % CH_MT7668_ACL_QUEUE_LEN;
+    memcpy(s->acl_rx_queue[slot], frame, total);
+    s->acl_rx_len[slot] = total;
+    s->acl_rx_count++;
+    if (ch_mt7668_trace_enabled()) {
+        qemu_log_mask(LOG_UNIMP,
+                      "usb-mt7668: acl rx len=%u queued=%u data=",
+                      total, s->acl_rx_count);
+        for (unsigned i = 0; i < total && i < 24; i++) {
+            qemu_log_mask(LOG_UNIMP, "%02x", frame[i]);
+        }
+        qemu_log_mask(LOG_UNIMP, "\n");
+    }
+}
+
+static const uint8_t ch_mt7668_sdp_hid_attrs[] = {
+    0x36,0x01,0x40,0x36,0x01,0x3d,0x09,0x00,0x00,0x0a,0x00,0x01,0x00,0x00,0x09,0x00,
+    0x01,0x35,0x03,0x19,0x11,0x24,0x09,0x00,0x04,0x35,0x0d,0x35,0x06,0x19,0x01,0x00,
+    0x09,0x00,0x11,0x35,0x03,0x19,0x00,0x11,0x09,0x00,0x05,0x35,0x03,0x19,0x10,0x02,
+    0x09,0x00,0x06,0x35,0x09,0x09,0x65,0x6e,0x09,0x00,0x6a,0x09,0x01,0x00,0x09,0x00,
+    0x09,0x35,0x08,0x35,0x06,0x19,0x11,0x24,0x09,0x01,0x00,0x09,0x00,0x0d,0x35,0x0f,
+    0x35,0x0d,0x35,0x06,0x19,0x01,0x00,0x09,0x00,0x13,0x35,0x03,0x19,0x00,0x11,0x09,
+    0x01,0x00,0x25,0x06,0x4d,0x54,0x4b,0x52,0x43,0x00,0x09,0x01,0x01,0x25,0x0f,0x52,
+    0x65,0x6d,0x6f,0x74,0x65,0x20,0x63,0x6f,0x6e,0x74,0x72,0x6f,0x6c,0x00,0x09,0x01,
+    0x02,0x25,0x09,0x4d,0x65,0x64,0x69,0x61,0x54,0x65,0x6b,0x00,0x09,0x02,0x00,0x09,
+    0x01,0x00,0x09,0x02,0x01,0x09,0x01,0x11,0x09,0x02,0x02,0x08,0x4c,0x09,0x02,0x03,
+    0x08,0x21,0x09,0x02,0x04,0x28,0x01,0x09,0x02,0x05,0x28,0x01,0x09,0x02,0x06,0x35,
+    0x60,0x35,0x5e,0x08,0x22,0x25,0x5a,0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,0x05,
+    0x07,0x19,0xe0,0x29,0xe7,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x08,0x81,0x02,0x95,
+    0x01,0x75,0x08,0x81,0x01,0x95,0x05,0x75,0x01,0x05,0x08,0x19,0x01,0x29,0x05,0x91,
+    0x02,0x95,0x01,0x75,0x03,0x91,0x01,0x95,0x06,0x75,0x08,0x15,0x00,0x25,0x65,0x05,
+    0x07,0x19,0x00,0x29,0x65,0x81,0x00,0xc0,0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
+    0x15,0x00,0x26,0xff,0x03,0x19,0x00,0x2a,0xff,0x03,0x75,0x10,0x95,0x01,0x81,0x00,
+    0xc0,0x09,0x02,0x07,0x35,0x08,0x35,0x06,0x09,0x04,0x09,0x09,0x01,0x00,0x09,0x02,
+    0x08,0x28,0x00,0x09,0x02,0x09,0x28,0x01,0x09,0x02,0x0a,0x28,0x00,0x09,0x02,0x0b,
+    0x09,0x01,0x00,0x09,0x02,0x0c,0x09,0x03,0xc0,0x09,0x02,0x0d,0x28,0x01,0x09,0x02,
+    0x0e,0x28,0x01,
+};
+
+static const uint8_t ch_mt7668_sdp_pnp_attrs[] = {
+    0x35,0x6a,0x35,0x68,0x09,0x00,0x00,0x0a,0x00,0x01,0x00,0x01,0x09,0x00,0x01,0x35,
+    0x03,0x19,0x12,0x00,0x09,0x00,0x04,0x35,0x0d,0x35,0x06,0x19,0x01,0x00,0x09,0x00,
+    0x01,0x35,0x03,0x19,0x00,0x01,0x09,0x00,0x05,0x35,0x03,0x19,0x10,0x02,0x09,0x00,
+    0x06,0x35,0x09,0x09,0x65,0x6e,0x09,0x00,0x6a,0x09,0x01,0x00,0x09,0x00,0x09,0x35,
+    0x08,0x35,0x06,0x19,0x12,0x00,0x09,0x01,0x03,0x09,0x02,0x00,0x09,0x01,0x03,0x09,
+    0x02,0x01,0x09,0x0e,0x8d,0x09,0x02,0x02,0x09,0x76,0x68,0x09,0x02,0x03,0x09,0x01,
+    0x00,0x09,0x02,0x04,0x28,0x01,0x09,0x02,0x05,0x09,0x00,0x01,
+};
+
+static void ch_mt7668_sdp_attribute_response(ChMt7668State *s, uint16_t cid,
+                                             uint8_t pdu, uint16_t tid,
+                                             const uint8_t *attrs,
+                                             unsigned attrs_len)
+{
+    uint8_t rsp[320] = { 0 };
+    unsigned params_len = 2 + attrs_len + 1;
+    unsigned total = 5 + params_len;
+
+    if (total > sizeof(rsp)) {
+        return;
+    }
+    rsp[0] = pdu;
+    rsp[1] = tid >> 8;
+    rsp[2] = tid & 0xff;
+    rsp[3] = params_len >> 8;
+    rsp[4] = params_len & 0xff;
+    rsp[5] = attrs_len >> 8;
+    rsp[6] = attrs_len & 0xff;
+    memcpy(rsp + 7, attrs, attrs_len);
+    rsp[7 + attrs_len] = 0; /* no continuation state */
+    ch_mt7668_queue_acl_frame(s, cid, rsp, total);
+}
+
+static bool ch_mt7668_sdp_has_uuid16(const uint8_t *data, unsigned len,
+                                     uint16_t uuid)
+{
+    for (unsigned i = 0; i + 2 < len; i++) {
+        if (data[i] == 0x19 && data[i + 1] == (uuid >> 8) &&
+                data[i + 2] == (uuid & 0xff)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ch_mt7668_sdp_service_attr_response(ChMt7668State *s, uint16_t cid,
+                                                uint16_t tid, const uint8_t *attrs,
+                                                unsigned attrs_len)
+{
+    uint8_t rsp[340];
+    unsigned total;
+
+    if (attrs_len + 8 > sizeof(rsp) || attrs_len > 0xffff) {
+        return;
+    }
+    total = attrs_len + 3;
+    rsp[0] = 0x05;
+    rsp[1] = tid >> 8;
+    rsp[2] = tid & 0xff;
+    rsp[3] = total >> 8;
+    rsp[4] = total & 0xff;
+    rsp[5] = attrs_len >> 8;
+    rsp[6] = attrs_len & 0xff;
+    memcpy(rsp + 7, attrs, attrs_len);
+    rsp[7 + attrs_len] = 0;
+    ch_mt7668_queue_acl_frame(s, cid, rsp, attrs_len + 8);
+}
+
+static void ch_mt7668_handle_sdp(ChMt7668State *s, uint16_t cid,
+                                 const uint8_t *sdp, unsigned len)
+{
+    uint8_t pdu;
+    uint16_t tid;
+    bool wants_pnp, wants_hid;
+
+    if (len < 5) {
+        return;
+    }
+    pdu = sdp[0];
+    tid = ((uint16_t)sdp[1] << 8) | sdp[2];
+    wants_pnp = ch_mt7668_sdp_has_uuid16(sdp, len, 0x1200);
+    wants_hid = ch_mt7668_sdp_has_uuid16(sdp, len, 0x1124);
+
+    if (pdu == 0x06) { /* ServiceSearchAttributeRequest */
+        const uint8_t *attrs = ch_mt7668_sdp_hid_attrs;
+        unsigned attrs_len = sizeof(ch_mt7668_sdp_hid_attrs);
+        if (wants_pnp && !wants_hid) {
+            attrs = ch_mt7668_sdp_pnp_attrs;
+            attrs_len = sizeof(ch_mt7668_sdp_pnp_attrs);
+        }
+        ch_mt7668_sdp_attribute_response(s, cid, 0x07, tid, attrs, attrs_len);
+        return;
+    }
+    if (pdu == 0x04) { /* ServiceAttributeRequest */
+        const uint8_t *attrs = ch_mt7668_sdp_hid_attrs;
+        unsigned attrs_len = sizeof(ch_mt7668_sdp_hid_attrs);
+        uint32_t handle = 0;
+        if (len >= 9) {
+            handle = ((uint32_t)sdp[5] << 24) | ((uint32_t)sdp[6] << 16) |
+                     ((uint32_t)sdp[7] << 8) | sdp[8];
+        }
+        if (handle == 0x00010001) {
+            attrs = ch_mt7668_sdp_pnp_attrs;
+            attrs_len = sizeof(ch_mt7668_sdp_pnp_attrs);
+        }
+        /* ch_mt7668_sdp_*_attrs are encoded for ServiceSearchAttribute:
+         * a sequence whose payload is one record sequence. A
+         * ServiceAttribute response instead carries that single record
+         * sequence directly, so strip only the outer data-element header. */
+        if (attrs_len >= 2 && attrs[0] == 0x35) {
+            attrs += 2;
+            attrs_len -= 2;
+        } else if (attrs_len >= 3 && attrs[0] == 0x36) {
+            attrs += 3;
+            attrs_len -= 3;
+        }
+        ch_mt7668_sdp_service_attr_response(s, cid, tid, attrs, attrs_len);
+        return;
+    }
+    if (pdu == 0x02) { /* ServiceSearchRequest: report both record handles. */
+        uint8_t rsp[18] = {
+            0x03, sdp[1], sdp[2], 0, 13,
+            0, 2, 0, 2,
+            0, 1, 0, 0,
+            0, 1, 0, 1,
+            0
+        };
+        ch_mt7668_queue_acl_frame(s, cid, rsp, sizeof(rsp));
+        return;
+    }
+}
+
+static void ch_mt7668_handle_l2cap_signal(ChMt7668State *s,
+                                          const uint8_t *sig, unsigned len)
+{
+    uint8_t code, id;
+    unsigned slen;
+    const uint8_t *data;
+
+    if (len < 4) {
+        return;
+    }
+    code = sig[0];
+    id = sig[1];
+    slen = sig[2] | ((unsigned)sig[3] << 8);
+    data = sig + 4;
+    if (slen > len - 4) {
+        return;
+    }
+
+    switch (code) {
+    case 0x02: { /* Connection Request */
+        uint16_t psm, remote_cid, local_cid = 0;
+        unsigned slot = CH_MT7668_L2CAP_CHANNELS;
+        uint8_t rsp[8];
+
+        if (slen < 4) {
+            return;
+        }
+        psm = data[0] | ((uint16_t)data[1] << 8);
+        remote_cid = data[2] | ((uint16_t)data[3] << 8);
+        for (unsigned i = 0; i < CH_MT7668_L2CAP_CHANNELS; i++) {
+            if (!s->l2cap[i].used) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == CH_MT7668_L2CAP_CHANNELS) {
+            local_cid = 0;
+        } else {
+            if (!s->l2cap_next_cid) {
+                s->l2cap_next_cid = 0x41;
+            }
+            local_cid = s->l2cap_next_cid++;
+            s->l2cap[slot].used = true;
+            s->l2cap[slot].psm = psm;
+            s->l2cap[slot].local_cid = local_cid;
+            s->l2cap[slot].remote_cid = remote_cid;
+            if (psm == 0x11) {
+                s->hid_control_remote_cid = remote_cid;
+            } else if (psm == 0x13) {
+                s->hid_interrupt_remote_cid = remote_cid;
+                if (s->hid_timer && !s->hid_input_armed) {
+                    s->hid_input_armed = true;
+                    timer_mod(s->hid_timer,
+                              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2500);
+                }
+            }
+        }
+        rsp[0] = local_cid & 0xff;
+        rsp[1] = local_cid >> 8;
+        rsp[2] = remote_cid & 0xff;
+        rsp[3] = remote_cid >> 8;
+        rsp[4] = 0;
+        rsp[5] = 0;
+        rsp[6] = 0;
+        rsp[7] = 0;
+        /* L2CAP connection response, id preserved. */
+        {
+            uint8_t out[12] = {
+                0x03, id, 8, 0,
+                rsp[0], rsp[1], rsp[2], rsp[3], rsp[4], rsp[5], rsp[6], rsp[7]
+            };
+            ch_mt7668_queue_acl_frame(s, 1, out, sizeof(out));
+        }
+        if (local_cid) {
+            /* Ask the initiator to configure the reverse direction too. */
+            uint8_t cfg[8] = {
+                0x04, (uint8_t)(0x40 + slot), 4, 0,
+                remote_cid & 0xff, remote_cid >> 8, 0, 0
+            };
+            ch_mt7668_queue_acl_frame(s, 1, cfg, sizeof(cfg));
+        }
+        return;
+    }
+    case 0x04: { /* Configuration Request */
+        uint16_t dcid;
+        uint16_t scid = 0;
+        uint8_t rsp[10];
+
+        if (slen < 4) {
+            return;
+        }
+        dcid = data[0] | ((uint16_t)data[1] << 8);
+        for (unsigned i = 0; i < CH_MT7668_L2CAP_CHANNELS; i++) {
+            if (s->l2cap[i].used && s->l2cap[i].local_cid == dcid) {
+                scid = s->l2cap[i].remote_cid;
+                break;
+            }
+        }
+        if (!scid) {
+            scid = dcid;
+        }
+        rsp[0] = 0x05;
+        rsp[1] = id;
+        rsp[2] = 6;
+        rsp[3] = 0;
+        rsp[4] = scid & 0xff;
+        rsp[5] = scid >> 8;
+        rsp[6] = 0;
+        rsp[7] = 0;
+        rsp[8] = 0;
+        rsp[9] = 0;
+        ch_mt7668_queue_acl_frame(s, 1, rsp, sizeof(rsp));
+        return;
+    }
+    case 0x05: /* Configuration Response: accepted; no state needed yet. */
+        return;
+    case 0x06: { /* Disconnection Request */
+        if (slen >= 4) {
+            uint16_t dcid = data[0] | ((uint16_t)data[1] << 8);
+            uint8_t rsp[8] = {
+                0x07, id, 4, 0, data[0], data[1], data[2], data[3]
+            };
+            for (unsigned i = 0; i < CH_MT7668_L2CAP_CHANNELS; i++) {
+                if (s->l2cap[i].used && s->l2cap[i].local_cid == dcid) {
+                    if (s->hid_control_remote_cid == s->l2cap[i].remote_cid) {
+                        s->hid_control_remote_cid = 0;
+                    }
+                    if (s->hid_interrupt_remote_cid == s->l2cap[i].remote_cid) {
+                        s->hid_interrupt_remote_cid = 0;
+                    }
+                    s->l2cap[i].used = false;
+                    break;
+                }
+            }
+            ch_mt7668_queue_acl_frame(s, 1, rsp, sizeof(rsp));
+        }
+        return;
+    }
+    case 0x0a: { /* Information Request */
+        uint16_t type = slen >= 2 ? data[0] | ((uint16_t)data[1] << 8) : 0;
+        uint8_t rsp[12] = {
+            0x0b, id, 8, 0,
+            type & 0xff, type >> 8, 0, 0,
+            0, 0, 0, 0
+        };
+        if (type == 1) { /* connectionless MTU */
+            rsp[2] = 6;
+            rsp[8] = 0xff;
+            rsp[9] = 0x02;
+            ch_mt7668_queue_acl_frame(s, 1, rsp, 10);
+        } else {
+            /* Extended feature mask: no enhanced retransmission/streaming. */
+            ch_mt7668_queue_acl_frame(s, 1, rsp, sizeof(rsp));
+        }
+        return;
+    }
+    default: { /* Command Reject, reason 0: command not understood. */
+        uint8_t rsp[6] = { 0x01, id, 2, 0, 0, 0 };
+        ch_mt7668_queue_acl_frame(s, 1, rsp, sizeof(rsp));
+        return;
+    }
+    }
+}
+
+static void ch_mt7668_hid_timer_cb(void *opaque)
+{
+    ChMt7668State *s = opaque;
+    static const uint8_t enter_press[] = {
+        0xa1,       /* HIDP DATA, input report */
+        0x01,       /* report ID 1: boot keyboard */
+        0x00, 0x00, /* modifiers, reserved */
+        0x28, 0x00, 0x00, 0x00, 0x00, 0x00 /* ENTER + empty slots */
+    };
+    static const uint8_t enter_release[] = {
+        0xa1, 0x01,
+        0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+
+    if (!s->acl_connected || !s->hid_interrupt_remote_cid) {
+        return;
+    }
+    if (!s->hid_key_phase) {
+        if (s->hid_key_count >= 8) {
+            return;
+        }
+        ch_mt7668_queue_acl_frame(s, s->hid_interrupt_remote_cid,
+                                  enter_press, sizeof(enter_press));
+        s->hid_key_phase = 1;
+        timer_mod(s->hid_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 120);
+        if (ch_mt7668_trace_enabled()) {
+            qemu_log_mask(LOG_UNIMP, "usb-mt7668: hid enter press injected\n");
+        }
+    } else {
+        ch_mt7668_queue_acl_frame(s, s->hid_interrupt_remote_cid,
+                                  enter_release, sizeof(enter_release));
+        s->hid_key_phase = 0;
+        s->hid_key_count++;
+        timer_mod(s->hid_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2500);
+        if (ch_mt7668_trace_enabled()) {
+            qemu_log_mask(LOG_UNIMP, "usb-mt7668: hid enter release injected\n");
+        }
+    }
+}
+
+static void ch_mt7668_handle_hid_control(ChMt7668State *s,
+                                         const uint8_t *data, unsigned len)
+{
+    uint8_t type;
+
+    if (!len || !s->hid_control_remote_cid) {
+        return;
+    }
+    type = data[0] & 0xf0;
+    if (type == 0x60) { /* GET_PROTOCOL: report protocol mode. */
+        uint8_t rsp[2] = { 0xa0, 0x01 };
+        ch_mt7668_queue_acl_frame(s, s->hid_control_remote_cid,
+                                  rsp, sizeof(rsp));
+    } else if (type == 0x80) { /* GET_IDLE: no idle rate limiting. */
+        uint8_t rsp[2] = { 0xa0, 0x00 };
+        ch_mt7668_queue_acl_frame(s, s->hid_control_remote_cid,
+                                  rsp, sizeof(rsp));
+    } else if (type == 0x50 || type == 0x70 || type == 0x90) {
+        /* SET report/protocol/idle are all acceptable for this simple
+         * always-report-mode keyboard. Handshake: successful. */
+        uint8_t handshake = 0x00;
+        ch_mt7668_queue_acl_frame(s, s->hid_control_remote_cid,
+                                  &handshake, sizeof(handshake));
+    } else if (type == 0x40) {
+        /* GET_REPORT is optional here; report that this request is not
+         * supported rather than leaving the host waiting forever. */
+        uint8_t handshake = 0x03;
+        ch_mt7668_queue_acl_frame(s, s->hid_control_remote_cid,
+                                  &handshake, sizeof(handshake));
+    } else if (ch_mt7668_trace_enabled()) {
+        qemu_log_mask(LOG_UNIMP,
+                      "usb-mt7668: hid control len=%u hdr=%02x\n",
+                      len, data[0]);
+    }
+}
+
+static void ch_mt7668_queue_num_completed(ChMt7668State *s)
+{
+    uint8_t event[7] = {
+        0x13, 0x05, 0x01,
+        s->acl_handle & 0xff, s->acl_handle >> 8,
+        0x01, 0x00
+    };
+
+    if (s->acl_connected) {
+        ch_mt7668_queue_hci_event(s, event, sizeof(event));
+    }
+}
+
+static void ch_mt7668_handle_acl(ChMt7668State *s,
+                                 const uint8_t *acl, unsigned len)
+{
+    unsigned hci_len, l2len;
+    uint16_t cid;
+
+    if (len < 8) {
+        return;
+    }
+    hci_len = acl[2] | ((unsigned)acl[3] << 8);
+    if (hci_len + 4 > len) {
+        return;
+    }
+    l2len = acl[4] | ((unsigned)acl[5] << 8);
+    cid = acl[6] | ((uint16_t)acl[7] << 8);
+    if (l2len + 4 > hci_len) {
+        return;
+    }
+    if (cid == 1) {
+        ch_mt7668_handle_l2cap_signal(s, acl + 8, l2len);
+    } else {
+        uint16_t psm = 0;
+        uint16_t remote_cid = cid;
+        for (unsigned i = 0; i < CH_MT7668_L2CAP_CHANNELS; i++) {
+            if (s->l2cap[i].used && s->l2cap[i].local_cid == cid) {
+                psm = s->l2cap[i].psm;
+                remote_cid = s->l2cap[i].remote_cid;
+                break;
+            }
+        }
+        if (psm == 1) {
+            ch_mt7668_handle_sdp(s, remote_cid, acl + 8, l2len);
+        } else if (psm == 0x11) {
+            ch_mt7668_handle_hid_control(s, acl + 8, l2len);
+        } else if (psm == 0x13 && ch_mt7668_trace_enabled()) {
+            qemu_log_mask(LOG_UNIMP,
+                          "usb-mt7668: hid interrupt tx len=%u\n", l2len);
+        } else if (ch_mt7668_trace_enabled()) {
+            qemu_log_mask(LOG_UNIMP,
+                          "usb-mt7668: l2cap tx cid=%04x psm=%04x len=%u\n",
+                          cid, psm, l2len);
+        }
+    }
+    ch_mt7668_queue_num_completed(s);
+}
+
+static void ch_mt7668_reset_acl_state(ChMt7668State *s)
+{
+    s->hid_control_remote_cid = 0;
+    s->hid_interrupt_remote_cid = 0;
+    s->hid_input_armed = false;
+    s->hid_key_phase = 0;
+    s->hid_key_count = 0;
+    s->l2cap_next_cid = 0;
+    s->acl_rx_head = 0;
+    s->acl_rx_count = 0;
+    memset(s->acl_rx_len, 0, sizeof(s->acl_rx_len));
+    memset(s->l2cap, 0, sizeof(s->l2cap));
+    if (s->hid_timer) {
+        timer_del(s->hid_timer);
+    }
+}
+
 static void ch_mt7668_handle_hci(ChMt7668State *s,
                                  const uint8_t *cmd, unsigned len)
 {
@@ -472,28 +1179,171 @@ static void ch_mt7668_handle_hci(ChMt7668State *s,
 
     if (ch_mt7668_trace_enabled()) {
         qemu_log_mask(LOG_UNIMP,
-                      "usb-mt7668: hci cmd ogf=%02x ocf=%03x opcode=%04x len=%u\n",
+                      "usb-mt7668: hci cmd ogf=%02x ocf=%03x opcode=%04x len=%u data=",
                       opcode >> 10, opcode & 0x3ff, opcode, len);
+        for (unsigned i = 0; i < len && i < 32; i++) {
+            qemu_log_mask(LOG_UNIMP, "%02x", cmd[i]);
+        }
+        qemu_log_mask(LOG_UNIMP, "\n");
     }
 
     switch (opcode) {
-    case 0x0401: /* HCI_Inquiry */
+    case 0x0401: { /* HCI_Inquiry */
+        static const uint8_t peer_bdaddr[6] = {
+            0x66, 0x55, 0x44, 0x33, 0x22, 0x11
+        };
+        static const uint8_t inquiry_complete[] = { 0x01, 0x01, 0x00 };
+        static const char peer_name[] = "MTKRC";
+        uint8_t result[2 + 255] = { 0 };
+
+        ch_mt7668_queue_hci_cs(s, opcode);
+        /* The stock middleware selects extended inquiry mode. Report one
+         * deterministic remote-control-class peer, then completion. This is
+         * still a discovery facade only; no ACL connection exists yet. */
+        if (s->inquiry_mode == 2) {
+            size_t name_len = sizeof(peer_name) - 1;
+            size_t eir_len = 2 + name_len;
+            result[0] = 0x2f;
+            result[1] = 255;
+            result[2] = 1;
+            memcpy(result + 3, peer_bdaddr, sizeof(peer_bdaddr));
+            result[9] = 1;       /* page-scan repetition mode R1 */
+            result[10] = 0;      /* reserved */
+            result[11] = 0x0c;   /* remote-control peripheral CoD 0x00250c */
+            result[12] = 0x25;
+            result[13] = 0x00;
+            result[16] = 0xd8;   /* RSSI -40 dBm */
+            result[17] = 1 + name_len;
+            result[18] = 0x09;   /* complete local name */
+            memcpy(result + 19, peer_name, name_len);
+            (void)eir_len;
+            ch_mt7668_queue_hci_event(s, result, sizeof(result));
+        } else {
+            uint8_t rssi_result[17] = {
+                0x22, 15, 1,
+                peer_bdaddr[0], peer_bdaddr[1], peer_bdaddr[2],
+                peer_bdaddr[3], peer_bdaddr[4], peer_bdaddr[5],
+                1, 0, 0x0c, 0x25, 0x00, 0, 0, 0xd8
+            };
+            ch_mt7668_queue_hci_event(s, rssi_result, sizeof(rssi_result));
+        }
+        ch_mt7668_queue_hci_event(s, inquiry_complete,
+                                  sizeof(inquiry_complete));
+        return;
+    }
     case 0x0403: /* HCI_Periodic_Inquiry_Mode */
-    case 0x0405: /* HCI_Create_Connection */
     case 0x0409: /* HCI_Accept_Connection_Request */
+        ch_mt7668_queue_hci_cs(s, opcode);
+        return;
+    case 0x0405: /* HCI_Create_Connection */
+        ch_mt7668_queue_hci_cs(s, opcode);
+        if (len >= 9) {
+            memcpy(s->acl_bdaddr, cmd + 3, 6);
+        } else {
+            static const uint8_t peer_bdaddr[6] = {
+                0x66, 0x55, 0x44, 0x33, 0x22, 0x11
+            };
+            memcpy(s->acl_bdaddr, peer_bdaddr, 6);
+        }
+        s->acl_handle = 1;
+        ch_mt7668_reset_acl_state(s);
+        s->acl_connected = true;
+        ch_mt7668_queue_peer_event(s, 0x03, 0);
+        return;
+    case 0x040f: /* HCI_Change_Connection_Packet_Type */
+        ch_mt7668_queue_hci_cs(s, opcode);
+        ch_mt7668_queue_peer_event(s, 0x1d, 0);
+        return;
+    case 0x0406: /* HCI_Disconnect */
+        ch_mt7668_queue_hci_cs(s, opcode);
+        if (s->acl_connected) {
+            s->acl_connected = false;
+            ch_mt7668_reset_acl_state(s);
+            ch_mt7668_queue_peer_event(s, 0x05, 0);
+        }
+        return;
+    case 0x0411: /* HCI_Authentication_Requested */
+        ch_mt7668_queue_hci_cs(s, opcode);
+        ch_mt7668_queue_peer_event(s, 0x17, 0); /* no stored key yet */
+        return;
+    case 0x0413: /* HCI_Set_Connection_Encryption */
+        ch_mt7668_queue_hci_cs(s, opcode);
+        ch_mt7668_queue_peer_event(s, 0x08, 0);
+        return;
     case 0x0419: /* HCI_Remote_Name_Request */
-    case 0x041c: /* HCI_Read_Remote_Extended_Features */
+        ch_mt7668_queue_hci_cs(s, opcode);
+        if (len >= 9) {
+            memcpy(s->acl_bdaddr, cmd + 3, 6);
+        }
+        ch_mt7668_queue_peer_event(s, 0x07, 0);
+        return;
     case 0x041b: /* HCI_Read_Remote_Supported_Features */
         ch_mt7668_queue_hci_cs(s, opcode);
-        if (opcode == 0x0401) {
-            static const uint8_t inquiry_complete[] = { 0x01, 0x01, 0x00 };
-            ch_mt7668_queue_hci_event(s, inquiry_complete,
-                                      sizeof(inquiry_complete));
-        }
+        ch_mt7668_queue_peer_event(s, 0x0b, 0);
+        return;
+    case 0x041c: /* HCI_Read_Remote_Extended_Features */
+        ch_mt7668_queue_hci_cs(s, opcode);
+        s->remote_ext_page = len > 5 ? cmd[5] : 0;
+        ch_mt7668_queue_peer_event(s, 0x23, 0);
+        return;
+    case 0x041d: /* HCI_Read_Remote_Version_Information */
+        ch_mt7668_queue_hci_cs(s, opcode);
+        ch_mt7668_queue_peer_event(s, 0x0c, 0);
+        return;
+    case 0x041f: /* HCI_Read_Clock_Offset */
+        ch_mt7668_queue_hci_cs(s, opcode);
+        ch_mt7668_queue_peer_event(s, 0x1c, 0);
+        return;
+    case 0x040c: { /* HCI_Link_Key_Negative_Reply: start SSP. */
+        ret[0] = 0;
+        memcpy(ret + 1, s->acl_bdaddr, 6);
+        ch_mt7668_queue_hci_cc(s, opcode, ret, 7);
+        ch_mt7668_queue_peer_event(s, 0x31, 0);
+        return;
+    }
+    case 0x042b: { /* HCI_IO_Capability_Reply */
+        ret[0] = 0;
+        memcpy(ret + 1, s->acl_bdaddr, 6);
+        ch_mt7668_queue_hci_cc(s, opcode, ret, 7);
+        /* Both peers can display/confirm: use numeric comparison. The host
+         * answers with HCI_User_Confirmation_Reply, which completes SSP. */
+        ch_mt7668_queue_peer_event(s, 0x32, 0);
+        ch_mt7668_queue_peer_event(s, 0x33, 0);
+        return;
+    }
+    case 0x042c: { /* HCI_User_Confirmation_Reply */
+        ret[0] = 0;
+        memcpy(ret + 1, s->acl_bdaddr, 6);
+        ch_mt7668_queue_hci_cc(s, opcode, ret, 7);
+        ch_mt7668_queue_peer_event(s, 0x36, 0);
+        ch_mt7668_queue_peer_event(s, 0x18, 0);
+        ch_mt7668_queue_peer_event(s, 0x06, 0);
+        return;
+    }
+    case 0x040b: /* HCI_Link_Key_Reply */
+        ret[0] = 0;
+        memcpy(ret + 1, s->acl_bdaddr, 6);
+        ch_mt7668_queue_hci_cc(s, opcode, ret, 7);
+        ch_mt7668_queue_peer_event(s, 0x06, 0);
+        return;
+    case 0x042d: /* HCI_User_Confirmation_Negative_Reply */
+    case 0x042e: /* HCI_User_Passkey_Reply */
+    case 0x042f: /* HCI_User_Passkey_Negative_Reply */
+    case 0x0430: /* HCI_Remote_OOB_Data_Reply */
+    case 0x0433: /* HCI_Remote_OOB_Data_Negative_Reply */
+    case 0x0434: /* HCI_IO_Capability_Negative_Reply */
+        ret[0] = 0;
+        memcpy(ret + 1, s->acl_bdaddr, 6);
+        ch_mt7668_queue_hci_cc(s, opcode, ret, 7);
         return;
 
     case 0x0c03: /* HCI_Reset */
         s->bt_powered = false;
+        s->acl_connected = false;
+        ch_mt7668_reset_acl_state(s);
+        s->intr_head = 0;
+        s->intr_count = 0;
+        memset(s->intr_len, 0, sizeof(s->intr_len));
         ch_mt7668_queue_hci_cc_status(s, opcode);
         return;
 
@@ -523,6 +1373,16 @@ static void ch_mt7668_handle_hci(ChMt7668State *s,
         rlen = 1 + sizeof(features);
         break;
     }
+    case 0x1004: { /* HCI_Read_Local_Extended_Features */
+        static const uint8_t features[8] = {
+            0xbf, 0xff, 0x8f, 0xfe, 0xdb, 0xff, 0x7b, 0x87
+        };
+        ret[1] = len > 3 ? cmd[3] : 0; /* requested page number */
+        ret[2] = 1;                    /* maximum page number */
+        memcpy(ret + 3, features, sizeof(features));
+        rlen = 1 + 2 + sizeof(features);
+        break;
+    }
     case 0x1005: { /* HCI_Read_Buffer_Size */
         ret[0] = 0;
         ret[1] = 0xfd;   /* ACL packet length 1021 */
@@ -541,6 +1401,23 @@ static void ch_mt7668_handle_hci(ChMt7668State *s,
         rlen = 1 + sizeof(bdaddr);
         break;
     }
+    case 0x100a: { /* HCI_Read_Data_Block_Size */
+        ret[0] = 0;
+        ret[1] = 0xfd;   /* maximum ACL data packet length */
+        ret[2] = 0x03;
+        ret[3] = 0xfd;   /* data block length */
+        ret[4] = 0x03;
+        ret[5] = 10;     /* total data blocks */
+        ret[6] = 0;
+        rlen = 7;
+        break;
+    }
+    case 0x100b: /* HCI_Read_Local_Supported_Codecs: no optional codecs. */
+        ret[0] = 0;
+        ret[1] = 0;      /* standard codec count */
+        ret[2] = 0;      /* vendor-specific codec count */
+        rlen = 3;
+        break;
     case 0x0c14: { /* HCI_Read_Local_Name */
         static const char name[] = "CHiQ MT7668";
         memcpy(ret + 1, name, sizeof(name));
@@ -583,10 +1460,14 @@ static void ch_mt7668_handle_hci(ChMt7668State *s,
         rlen = 5;
         break;
     case 0x0c45: /* HCI_Write_Inquiry_Mode */
+        s->inquiry_mode = len > 3 ? cmd[3] : 0;
+        ch_mt7668_queue_hci_cc_status(s, opcode);
+        return;
     case 0x0c52: /* HCI_Write_Extended_Inquiry_Response */
     case 0x0c56: /* HCI_Write_Simple_Pairing_Mode */
     case 0x0c63: /* HCI_Set_Event_Mask_Page_2 */
     case 0x0c6d: /* HCI_Write_LE_Host_Support */
+    case 0x080f: /* HCI_Write_Default_Link_Policy_Settings */
     case 0x0c01: /* HCI_Set_Event_Mask */
     case 0x0c05: /* HCI_Set_Event_Filter */
     case 0x0c13: /* HCI_Write_Local_Name */
@@ -687,6 +1568,23 @@ static void ch_mt7668_handle_hci(ChMt7668State *s,
         ret[2] = 0;
         rlen = 3;
         break;
+    case 0xfc7a: /* MTK TCI sleep setup used by the stock USB driver. */
+        ch_mt7668_queue_hci_cc_status(s, opcode);
+        return;
+    case 0xfc5c: { /* MTK APCF-reserved setup; completion carries padding. */
+        static const uint8_t apcf_event[] = {
+            0x0e, 0x06, 0x01, 0x5c, 0xfc, 0x00, 0x00, 0x00
+        };
+        ch_mt7668_queue_hci_event(s, apcf_event, sizeof(apcf_event));
+        return;
+    }
+    case 0xfd53: { /* MTK vendor capability query; report a zeroed bitmap. */
+        uint8_t vendor_event[20] = {
+            0x0e, 0x12, 0x01, 0x53, 0xfd, 0x00
+        };
+        ch_mt7668_queue_hci_event(s, vendor_event, sizeof(vendor_event));
+        return;
+    }
     default:
         /* Vendor command or an op not needed by the current probe. Treat it
          * as successful so the Bluetooth stack remains non-blocking, but log
@@ -1006,8 +1904,24 @@ static void ch_mt7668_handle_data(USBDevice *dev, USBPacket *p)
             }
             ch_mt7668_handle_wifi_init_cmd(s, head, head_len);
         } else {
-            /* Bluetooth ACL/SCO traffic is accepted and discarded by this
-             * facade. Consuming it avoids spurious probe stalls. */
+            /* Bluetooth ACL/SCO traffic is accepted and discarded for now.
+             * Keep a compact trace of ACL TX: the next implementation step is
+             * the L2CAP/HID responder behind endpoint 2. */
+            if (ep == 2) {
+                uint8_t acl[CH_MT7668_ACL_PACKET_MAX];
+                if (plen <= sizeof(acl)) {
+                    ch_mt7668_peek_packet(p, acl, plen);
+                    if (ch_mt7668_trace_enabled()) {
+                        qemu_log_mask(LOG_UNIMP,
+                                      "usb-mt7668: acl tx len=%zu data=", plen);
+                        for (size_t i = 0; i < plen && i < 32; i++) {
+                            qemu_log_mask(LOG_UNIMP, "%02x", acl[i]);
+                        }
+                        qemu_log_mask(LOG_UNIMP, "\n");
+                    }
+                    ch_mt7668_handle_acl(s, acl, plen);
+                }
+            }
             usb_packet_skip(p, plen);
         }
         return;
@@ -1032,6 +1946,20 @@ static void ch_mt7668_handle_data(USBDevice *dev, USBPacket *p)
         return;
     }
 
+    if (ep == 2 && s->acl_rx_count) {
+        unsigned len = s->acl_rx_len[s->acl_rx_head];
+
+        if (len > p->iov.size) {
+            len = p->iov.size;
+        }
+        usb_packet_copy(p, s->acl_rx_queue[s->acl_rx_head], len);
+        if (len == s->acl_rx_len[s->acl_rx_head]) {
+            s->acl_rx_head = (s->acl_rx_head + 1) % CH_MT7668_ACL_QUEUE_LEN;
+            s->acl_rx_count--;
+        }
+        return;
+    }
+
     if (ep == 1 && s->intr_count) {
         unsigned len = s->intr_len[s->intr_head];
 
@@ -1039,6 +1967,15 @@ static void ch_mt7668_handle_data(USBDevice *dev, USBPacket *p)
             len = p->iov.size;
         }
         usb_packet_copy(p, s->intr_queue[s->intr_head], len);
+        if (ch_mt7668_trace_enabled()) {
+            qemu_log_mask(LOG_UNIMP,
+                          "usb-mt7668: hci evt ep1 len=%u left=%u data=",
+                          len, s->intr_count - 1);
+            for (unsigned i = 0; i < len && i < 24; i++) {
+                qemu_log_mask(LOG_UNIMP, "%02x", s->intr_queue[s->intr_head][i]);
+            }
+            qemu_log_mask(LOG_UNIMP, "\n");
+        }
         s->intr_head = (s->intr_head + 1) % CH_MT7668_INTR_QUEUE_LEN;
         s->intr_count--;
         return;
@@ -1050,8 +1987,12 @@ static void ch_mt7668_handle_data(USBDevice *dev, USBPacket *p)
 
 static void ch_mt7668_realize(USBDevice *dev, Error **errp)
 {
+    ChMt7668State *s = USB_MT7668(dev);
+
     usb_desc_create_serial(dev);
     usb_desc_init(dev);
+    s->hid_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                ch_mt7668_hid_timer_cb, s);
 }
 
 static void ch_mt7668_class_init(ObjectClass *klass, void *data)

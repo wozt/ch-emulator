@@ -1151,3 +1151,64 @@ facade EP0 → interrupt EP1 → `btmtk_usb` receive ring → userspace. The nex
 increment is to trigger or reproduce the real Bluedroid initialization,
 capture any vendor-specific commands, then implement the minimum ACL/L2CAP
 HID path needed for a virtual MTK remote-control peer.
+
+## 2026-12-13 — emulated MTKRC Bluetooth HID peer reaches evdev end to end
+
+The `usb-mt7668` facade now implements enough of the Bluetooth controller
+and peer protocol for the unmodified stock userspace stack to pair and use a
+virtual remote control. This is no longer only an HCI probe responder: the
+facade emits an Extended Inquiry Result for peer `MTKRC`
+(`11:22:33:44:55:66`, class of device `0x00250c`), completes Secure Simple
+Pairing and authentication, accepts ACL connections, implements the minimal
+L2CAP signaling channel, serves static SDP records for PnP/HID, accepts the
+HID control (`PSM 0x11`) and interrupt (`PSM 0x13`) channels, and injects a
+small HID boot-keyboard ENTER press/release sequence as a validation hook.
+
+The protocol details that were required by the stock Bluedroid/MTK
+middleware included:
+
+- correctly sized HCI events (notably events larger than 255 bytes;
+  `intr_len` must not be `uint8_t`);
+- vendor MTK command/result events for the kernel driver probe;
+- extended inquiry results in inquiry mode 2;
+- remote name/version/features and extended-feature pages;
+- link-key reply authentication and encryption-change events;
+- ACL flow-control `Number Of Completed Packets` events;
+- state reset of HCI/ACL/L2CAP state on `HCI_Reset`;
+- L2CAP connection/configuration/disconnection, including freeing closed
+  channels so later SDP traffic cannot exhaust the small channel table;
+- distinct SDP response layouts for `ServiceAttribute` and
+  `ServiceSearchAttribute` PDUs;
+- canonical HID SDP protocol descriptors with L2CAP PSM values encoded as
+  uint16 rather than UUID16;
+- HIDP report-protocol/idle responses on the control channel.
+
+Validation used the stock middleware library inside the emulated guest. The
+test client enabled Bluetooth, discovered and paired the peer, connected HID,
+and the middleware wrote the paired-device history. The guest then exposed a
+UHID-backed Linux input device:
+
+```text
+I: Bus=0005 Vendor=0e8d Product=7668 Version=0100
+N: Name="MTKRC"
+U: Uniq=66:55:44:33:22:11
+H: Handlers=kbd event2
+```
+
+`evgrab` on `/dev/input/event2` captured repeated HID-generated ENTER key
+press and release events:
+
+```text
+type=KEY code=0x001c(28) value=1
+type=KEY code=0x001c(28) value=0
+```
+
+This validates the full chain facade EP0/EP1/EP2 -> `btmtk_usb` ->
+`/dev/stpbt` -> stock Bluedroid/MTK middleware -> HID host -> `/dev/uhid` ->
+Linux evdev. The remaining instability is in the guest test/middleware
+process, which sometimes prints glibc heap-corruption diagnostics after the
+UHID device is created. The input path nevertheless remains functional in
+the validation run; whether this is a latent stock middleware bug or an
+artifact of the synthetic test harness is still unresolved. WiFi data-path
+emulation and interactive/general-purpose Bluetooth injection remain future
+work.
