@@ -76,21 +76,26 @@ memory tracking is the intended replacement.
 
 ## Running
 
-Historical headless mode:
+The default desktop mode opens the SDL video window and starts the standalone
+GTK CHiQ remote control beside it:
 
 ```sh
 ./tools/start.sh
 ```
 
-Native SDL or GTK windows:
+Headless and alternate display modes are explicit command-line options:
 
 ```sh
-DISPLAY_BACKEND=sdl ./tools/start.sh
-DISPLAY_BACKEND=gtk ./tools/start.sh
+./tools/start.sh --headless
+./tools/start.sh --gtk       # GTK window with the embedded remote strip
+./tools/start.sh --no-remote # SDL video window without the external remote
 ```
 
-The serial configuration is unchanged: use the terminal by default or set
-`UART_LOG`/`SERIAL` as before.
+Run `./tools/start.sh --help` for the complete option list. The serial
+configuration is unchanged: use the terminal by default or set
+`UART_LOG`/`SERIAL` as before. The environment-variable interface remains
+available for automation (`DISPLAY_BACKEND=sdl`, `DISPLAY_BACKEND=gtk`,
+`GTK_REMOTE=0`, ...), with command-line options taking precedence.
 
 ## Synthetic colour-bar test
 

@@ -291,8 +291,10 @@ A first native QEMU display pipeline is now implemented in
 the direct GOP/GWIN banks in the RIU backing store, reads enabled framebuffers
 from guest memory and composites them into a `DisplaySurface`.
 `DISPLAY_BACKEND=sdl` or `gtk` in `tools/start.sh` opens the corresponding
-native window while preserving the existing UART setup; the default remains
-`-display none`.
+native window while preserving the existing UART setup. Since the interactive
+launcher update, the default auto mode selects SDL when a desktop display is
+available and falls back to `-display none` otherwise; `--headless` selects
+headless mode explicitly.
 
 The first hardware-independent validation passes: `tests/display_test.S`
 programs GOP0/GWIN0 and `tools/smoke_display.py` verifies an exact 640x480
@@ -595,9 +597,9 @@ Note: the "BootLogo is using DFB Layer [2]" + GetDisplayLayer warning
 sequence ALSO appears on the real TV (boot_test.log) - it is stock
 behaviour, not an emulator defect.
 
-Remaining for visual validation: boot with DISPLAY_BACKEND=sdl and
-check whether the GWINs stay enabled past the bootlogo phase and the
-scanout shows the real UI.
+Remaining for visual validation: boot in the default SDL mode (or with
+`DISPLAY_BACKEND=sdl`) and check whether the GWINs stay enabled past the
+bootlogo phase and the scanout shows the real UI.
 
 ## IR remote control emulation (2026-12-11)
 

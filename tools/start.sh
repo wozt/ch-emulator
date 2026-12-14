@@ -2,7 +2,7 @@
 # Boot the real SBoot payload (sboot.bin extracted at boot0.bin+0xE000)
 # on the ch-emulator-m7322 machine, against the real eMMC image.
 #
-# Usage: tools/start.sh [extra qemu args...]   (Ctrl+C to quit)
+# Usage: tools/start.sh [options] [--] [extra qemu args...]  (Ctrl+C to quit)
 #
 # Env overrides:
 #   SBOOT_BIN       payload file            (default: firmware/sboot.bin,
@@ -33,12 +33,184 @@
 #   PATCH_AUTH      1 applies the hardware-compatible runtime U-Boot auth
 #                   bypass after relocation (default: 1; set 0 for strict
 #                   secure-boot behaviour)
-#   DISPLAY_BACKEND QEMU display backend    (default: none; sdl or gtk opens
-#                   the native emulated-panel window while UART stays on the
-#                   configured serial output)
+#   DISPLAY_BACKEND QEMU display backend    (default: auto = sdl when a
+#                   desktop display is available, none otherwise; use
+#                   --headless for explicit headless mode)
+#   GTK_REMOTE      auto/1/0 external GTK remote control with SDL
+#                   (default: auto = enabled for sdl, disabled otherwise;
+#                   gtk already embeds its own remote strip)
+#   GTK_REMOTE_ON_TOP 1 keeps the external GTK remote above other windows
+#                   (default: 0)
 #
 # No timeout: Ctrl+C stops QEMU cleanly.
 set -eu
+
+usage()
+{
+    cat <<'EOF'
+Usage: tools/start.sh [options] [--] [extra qemu args...]
+
+Default desktop mode starts everything needed for interactive emulation:
+the QEMU SDL video window plus the standalone GTK CHiQ remote control.
+Press Ctrl+C in the terminal to stop QEMU and the remote.
+
+Display/input options:
+  --headless          run without a video window or GTK remote
+  --sdl               use the SDL video window and external GTK remote
+  --gtk               use the GTK video window with its embedded remote strip
+  --no-display        disable the video window but leave remote selection unchanged
+  --remote            force the standalone GTK remote on
+  --no-remote         disable the standalone GTK remote
+  --remote-on-top     keep the standalone GTK remote above other windows
+
+Common machine options:
+  --smp N             number of emulated CPUs (default: 4; this firmware needs 4)
+  --mem SIZE          guest RAM size (default: 1024M)
+  --ssh-port PORT     host TCP port forwarded to guest SSH (default: 2222)
+
+I/O and logging options:
+  --uart-log FILE     log serial output to FILE instead of the terminal
+  --trace-log FILE    QEMU debug trace file (default: logs/sboot-trace.log)
+  --serial SPEC       full QEMU -serial specification, overriding UART_LOG
+  --monitor SPEC      full QEMU monitor specification (default: unix socket)
+  -h, --help          show this help and exit
+
+Everything after the first unknown option or after -- is passed directly to
+qemu-system-aarch64. Examples:
+
+  tools/start.sh
+  tools/start.sh --headless --uart-log /tmp/ch-uart.log
+  tools/start.sh --sdl --remote-on-top --ssh-port 2356
+  tools/start.sh --gtk -- -full-screen
+
+Advanced inputs can still be overridden with environment variables:
+  SBOOT_BIN EMMC_IMAGE EMMC_BOOT0 EMMC_BOOT1 SEED_TEE SRAM_RSA_KEY
+  QEMU_MEM SRAM_SIZE SMP PATCH_AUTH SSH_HOSTFWD_PORT UART_LOG SERIAL
+  UART_TIMESTAMP UART_COLOR MONITOR MONITOR_SOCK TRACE_LOG CH_TRACE_REGS
+  DISPLAY_BACKEND GTK_REMOTE GTK_REMOTE_ON_TOP
+EOF
+}
+
+missing_option_value()
+{
+    echo "error: option '$1' requires a value" >&2
+    echo "try 'tools/start.sh --help'" >&2
+    exit 2
+}
+
+cli_display_backend=
+cli_gtk_remote=
+cli_remote_on_top=
+cli_smp=
+cli_mem=
+cli_ssh_port=
+cli_uart_log=
+cli_trace_log=
+cli_serial=
+cli_monitor=
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --headless)
+            cli_display_backend=none
+            cli_gtk_remote=0
+            ;;
+        --sdl)
+            cli_display_backend=sdl
+            ;;
+        --gtk)
+            cli_display_backend=gtk
+            ;;
+        --no-display)
+            cli_display_backend=none
+            ;;
+        --remote)
+            cli_gtk_remote=1
+            ;;
+        --no-remote)
+            cli_gtk_remote=0
+            ;;
+        --remote-on-top)
+            cli_remote_on_top=1
+            ;;
+        --smp)
+            [ "$#" -ge 2 ] || missing_option_value "$1"
+            cli_smp=$2
+            shift 2
+            continue
+            ;;
+        --mem)
+            [ "$#" -ge 2 ] || missing_option_value "$1"
+            cli_mem=$2
+            shift 2
+            continue
+            ;;
+        --ssh-port)
+            [ "$#" -ge 2 ] || missing_option_value "$1"
+            cli_ssh_port=$2
+            shift 2
+            continue
+            ;;
+        --uart-log)
+            [ "$#" -ge 2 ] || missing_option_value "$1"
+            cli_uart_log=$2
+            shift 2
+            continue
+            ;;
+        --trace-log)
+            [ "$#" -ge 2 ] || missing_option_value "$1"
+            cli_trace_log=$2
+            shift 2
+            continue
+            ;;
+        --serial)
+            [ "$#" -ge 2 ] || missing_option_value "$1"
+            cli_serial=$2
+            shift 2
+            continue
+            ;;
+        --monitor)
+            [ "$#" -ge 2 ] || missing_option_value "$1"
+            cli_monitor=$2
+            shift 2
+            continue
+            ;;
+        --smp=*)
+            cli_smp=${1#*=}
+            ;;
+        --mem=*)
+            cli_mem=${1#*=}
+            ;;
+        --ssh-port=*)
+            cli_ssh_port=${1#*=}
+            ;;
+        --uart-log=*)
+            cli_uart_log=${1#*=}
+            ;;
+        --trace-log=*)
+            cli_trace_log=${1#*=}
+            ;;
+        --serial=*)
+            cli_serial=${1#*=}
+            ;;
+        --monitor=*)
+            cli_monitor=${1#*=}
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            # Unknown arguments belong to QEMU. Keep them and the rest in $@.
+            break
+            ;;
+    esac
+    shift
+done
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 QEMU=$ROOT/build/qemu/qemu-system-aarch64
@@ -50,22 +222,38 @@ EMMC_BOOT0=${EMMC_BOOT0:-$CHIQ/backup_02_12_2026/mmcblk0boot0.bin}
 EMMC_BOOT1=${EMMC_BOOT1:-$CHIQ/backup_02_12_2026/mmcblk0boot1.bin}
 SEED_TEE=${SEED_TEE:-$ROOT/firmware/efuse-seed-tee.bin}
 SRAM_RSA_KEY=${SRAM_RSA_KEY:-$ROOT/firmware/sram-rsa-key.bin}
-QEMU_MEM=${QEMU_MEM:-1024M}
+QEMU_MEM=${cli_mem:-${QEMU_MEM:-1024M}}
 SRAM_SIZE=${SRAM_SIZE:-131072}
-SMP=${SMP:-4}
+SMP=${cli_smp:-${SMP:-4}}
 PATCH_AUTH=${PATCH_AUTH:-1}
-UART_LOG=${UART_LOG:-}
-SERIAL=${SERIAL:-}
-TRACE_LOG=${TRACE_LOG:-$ROOT/logs/sboot-trace.log}
-DISPLAY_BACKEND=${DISPLAY_BACKEND:-none}
+UART_LOG=${cli_uart_log:-${UART_LOG:-}}
+SERIAL=${cli_serial:-${SERIAL:-}}
+TRACE_LOG=${cli_trace_log:-${TRACE_LOG:-$ROOT/logs/sboot-trace.log}}
+DISPLAY_BACKEND=${cli_display_backend:-${DISPLAY_BACKEND:-auto}}
 export CH_REMOTE_UI=1
 MONITOR_SOCK=${MONITOR_SOCK:-/tmp/ch-emulator-monitor.sock}
-MONITOR=${MONITOR-unix:$MONITOR_SOCK,server,nowait}
+MONITOR=${cli_monitor:-${MONITOR-unix:$MONITOR_SOCK,server,nowait}}
+SSH_HOSTFWD_PORT=${cli_ssh_port:-${SSH_HOSTFWD_PORT:-2222}}
+
+# Auto means desktop mode when a display server is available. In a shell
+# without X11/Wayland it degrades to headless mode instead of making QEMU
+# fail while trying to open SDL.
+if [ "$DISPLAY_BACKEND" = "auto" ]; then
+    if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        DISPLAY_BACKEND=sdl
+    else
+        DISPLAY_BACKEND=none
+        echo "note: no display server detected; using headless mode" >&2
+    fi
+fi
 
 mkdir -p "$(dirname "$TRACE_LOG")"
 uart_logger_pid=
 uart_sock=
 monitor_sock_cleanup=
+remote_pid=
+GTK_REMOTE=${cli_gtk_remote:-${GTK_REMOTE:-auto}}
+GTK_REMOTE_ON_TOP=${cli_remote_on_top:-${GTK_REMOTE_ON_TOP:-0}}
 UART_TIMESTAMP=${UART_TIMESTAMP:-1}
 if [ -z "$SERIAL" ]; then
     if [ -n "$UART_LOG" ]; then
@@ -91,6 +279,10 @@ cleanup_uart_logger()
     fi
     if [ -n "$uart_sock" ]; then
         rm -f "$uart_sock"
+    fi
+    if [ -n "$remote_pid" ]; then
+        kill "$remote_pid" 2>/dev/null || true
+        wait "$remote_pid" 2>/dev/null || true
     fi
     if [ -n "$monitor_sock_cleanup" ]; then
         rm -f "$monitor_sock_cleanup"
@@ -125,7 +317,7 @@ fi
 
 args="-M ch-emulator-m7322 -accel tcg -m $QEMU_MEM -smp $SMP \
     -display $DISPLAY_BACKEND $monitor_args \
-    -serial $SERIAL -netdev user,id=ch-net0,hostfwd=tcp::${SSH_HOSTFWD_PORT:-2222}-:22 -no-reboot \
+    -serial $SERIAL -netdev user,id=ch-net0,hostfwd=tcp::${SSH_HOSTFWD_PORT}-:22 -no-reboot \
     -d unimp,guest_errors -D $TRACE_LOG \
     -device loader,file=$SBOOT_BIN,addr=0x1fc00000,force-raw=on"
 i=0
@@ -137,5 +329,34 @@ while [ "$i" -lt "$SMP" ]; do
     args="$args -device loader,addr=$cpu_addr,cpu-num=$i"
     i=$((i + 1))
 done
+
+# With the SDL backend there is no GTK container in which the embedded
+# remote strip can live, so launch the standalone GTK remote beside the
+# emulator window. The gtk backend already has the integrated strip.
+want_gtk_remote=0
+case "$GTK_REMOTE" in
+    1|yes|true)
+        want_gtk_remote=1
+        ;;
+    auto)
+        if [ "$DISPLAY_BACKEND" = "sdl" ]; then
+            want_gtk_remote=1
+        fi
+        ;;
+esac
+if [ "$want_gtk_remote" = "1" ]; then
+    if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        if [ "$GTK_REMOTE_ON_TOP" != "0" ]; then
+            python3 "$ROOT/tools/ch_remote.py" --always-on-top &
+        else
+            python3 "$ROOT/tools/ch_remote.py" &
+        fi
+        remote_pid=$!
+        echo "GTK remote control started (pid $remote_pid)"
+    else
+        echo "warning: GTK remote requested but no display is available" >&2
+    fi
+fi
+
 # shellcheck disable=SC2086
 "$QEMU" $args "$@"
