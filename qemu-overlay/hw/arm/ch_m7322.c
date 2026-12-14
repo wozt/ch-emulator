@@ -4960,6 +4960,7 @@ static void ch_m7322_start(MachineState *ms)
     ch_xiu_init(ms);
     ch_timer_init(ms);
     ch_display_init(ms);
+    ch_mali_init(ms, qdev_get_gpio_in(gic, 85 - GIC_INTERNAL));
     if (getenv("CH_BSS_WATCH")) {
         ch_bss_host = memory_region_get_ram_ptr(ms->ram) + 0x103000;
         MemoryRegion *w = g_new0(MemoryRegion, 1);

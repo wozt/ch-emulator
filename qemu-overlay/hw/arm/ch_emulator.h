@@ -169,6 +169,7 @@ void ch_xiu_init(MachineState *ms);
 void ch_timer_init(MachineState *ms);
 void ch_display_init(MachineState *ms);
 void ch_display_reset(void);
+void ch_mali_init(MachineState *ms, qemu_irq irq);
 void ch_jpeg_write(uint8_t *regs, hwaddr offset, uint64_t value,
                    unsigned size);
 void ch_jpeg_reset(void);
