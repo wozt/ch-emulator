@@ -1277,3 +1277,23 @@ p2p0 and ap0 are also registered
 This is initialization/runtime-command emulation, not yet a working wireless
 data path. Scan-result, association, TX_DONE, and 802.11/Ethernet RX/TX data
 framing remain future work.
+
+### Scan completion milestone
+
+A controlled scan can now be started with the stock `wpa_supplicant` binary
+(`LD_LIBRARY_PATH=/mslib:/lib:/usr/lib`, ctrl interface `/tmp/wpa`). The
+scan reaches `CMD_ID_SCAN_REQ_V2`; the facade answers with a version-3
+`EVENT_ID_SCAN_DONE` whose sequence number is copied from the scan payload
+rather than the command header. Validation shows the stock driver completing
+the scan state machine:
+
+```text
+AIS: IDLE -> SCAN
+SCN: IDLE -> SCANNING
+SCN: SCANNING -> IDLE
+AIS: SCAN -> IDLE
+```
+
+`wpa_cli scan_results` is still empty because no beacon/probe-response RX
+frame is emulated yet. Scan completion is therefore validated, but visible
+AP discovery and association remain future work.

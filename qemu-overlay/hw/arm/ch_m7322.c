@@ -1828,6 +1828,19 @@ static void ch_mt7668_handle_wifi_runtime_cmd(ChMt7668State *s,
         return;
     }
 
+    if (cid == 0x03 && set_query) { /* CMD_ID_SCAN_REQ_V2 */
+        uint8_t done[340] = { 0 };
+
+        /* EVENT_SCAN_DONE: sequence, one completed channel, final firmware
+         * scan state (7), version 3, no sparse-channel information. */
+        done[0] = len > 64 ? buf[64] : seq;
+        done[4] = 1;
+        done[5] = 7;
+        done[6] = 3;
+        ch_mt7668_queue_wifi_rx_event(s, 0x0d, seq, done, sizeof(done));
+        return;
+    }
+
     /* Most set commands only need a sequence-matching event whose ID is not
      * claimed by the driver's unsolicited-event table. Query payloads that
      * need real contents are added above as the initialization sequence is
