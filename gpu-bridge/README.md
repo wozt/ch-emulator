@@ -34,6 +34,20 @@ The bind mount is runtime-only and does not modify the read-only MSLIB
 partition or the backing eMMC image.  Applications already running must be
 restarted before they see the replacement library.
 
+For browser validation prefer the delayed helper:
+
+```sh
+gpu-bridge/inject-late.sh /tmp/ch-gfx-debug/uart.log
+```
+
+It waits for `Join success(SrafBrowserEngine)` before bind-mounting the shim.
+This avoids early system EGL users while still preceding the Chromium GPU
+process.  The helper is required because Chromium dlopens the absolute path
+`/mslib/libEGL.so` (a symlink to `libMali.so`), so `LD_LIBRARY_PATH` cannot
+scope the override to the browser.  A clean validation boot using this helper
+showed no `graphics_system` abort and reached the visible 404 page with 20
+swaps, 401 `glDrawElements` calls and 73.7 MiB of frame readback.
+
 ## Browser milestone
 
 The bridge now covers the EGL/GLES2 entry points needed by the stock Chromium
