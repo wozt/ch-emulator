@@ -1244,3 +1244,36 @@ earlier corruption was triggered by the oversized/verbose SDP discovery data
 in this old Bluedroid/MTK middleware, although the exact overwriting code has
 not been identified. The compact-record form is therefore kept as the
 interoperable subset required by the stock stack.
+
+## 2026-12-14 — runtime WiFi command/event emulation reaches wlan0 creation
+
+The WiFi facade now goes beyond the ROM firmware-download probe. After both
+N9 and CR4 firmware-start commands are observed, endpoint 8 accepts the
+driver's remapped runtime command queue. Runtime commands do not keep the
+firmware-download `0x8000`/`0xf800` port/queue identifier: the USB HIF layer
+maps MCU command queues through `USB_TX_CMD_QUEUE_MASK`, producing `0xfxxx`
+identifiers (typically `0xf000`). Treating those packets as downloads had
+therefore left the first runtime command permanently NAKed.
+
+Runtime commands are now consumed and answered as normal RX events framed
+with the 16-byte `HW_MAC_RX_DESC_T` software-event type (`0xe000`) followed
+by the 12-byte `WIFI_EVENT_T` header and DWORD padding/terminator. The first
+real response is `EVENT_ID_NIC_CAPABILITY`; other currently unmodelled set
+commands receive sequence-matching empty events so the driver's command
+state machine can continue. Capability feature flags are deliberately zero,
+which avoids entering the optional `NIC_CAPABILITY_V2` path until the base
+subset is stable.
+
+Validated in a stock-firmware boot:
+
+```text
+wlanQueryNicCapability no longer reports wait-for-event failure
+wlanAdapterStart continues through the runtime configuration commands
+wlanProbe: probe success
+wlan0 exists with MAC 02:00:00:00:76:68
+p2p0 and ap0 are also registered
+```
+
+This is initialization/runtime-command emulation, not yet a working wireless
+data path. Scan-result, association, TX_DONE, and 802.11/Ethernet RX/TX data
+framing remain future work.

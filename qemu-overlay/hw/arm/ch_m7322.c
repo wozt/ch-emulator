@@ -81,7 +81,7 @@ static QEMUTimer *ch_m7322_kick_timer;
 #define CH_MT7668_ACL_PACKET_MAX 1024
 #define CH_MT7668_L2CAP_CHANNELS 4
 #define CH_MT7668_WIFI_QUEUE_LEN 16
-#define CH_MT7668_WIFI_EVENT_MAX 80
+#define CH_MT7668_WIFI_EVENT_MAX 2048
 #define CH_MT7668_REG_COUNT 32
 #define WIFI_FUNC_INIT_DONE (1u << 0)
 #define WIFI_FUNC_N9_DONE (1u << 1)
@@ -113,7 +113,7 @@ typedef struct ChMt7668State {
     unsigned intr_head;
     unsigned intr_count;
     uint8_t wifi_queue[CH_MT7668_WIFI_QUEUE_LEN][CH_MT7668_WIFI_EVENT_MAX];
-    uint8_t wifi_len[CH_MT7668_WIFI_QUEUE_LEN];
+    uint16_t wifi_len[CH_MT7668_WIFI_QUEUE_LEN];
     unsigned wifi_head;
     unsigned wifi_count;
     bool bt_powered;
@@ -1732,6 +1732,109 @@ static void ch_mt7668_queue_init_result(ChMt7668State *s, uint8_t seq)
                                seq, payload, sizeof(payload));
 }
 
+
+/* Runtime events use the normal HW_MAC_RX_DESC + WIFI_EVENT format, unlike
+ * the 24-byte INIT_HIF_RX_HEADER_T used only while downloading firmware. */
+static void ch_mt7668_queue_wifi_rx_event(ChMt7668State *s,
+                                          uint8_t event_id, uint8_t seq,
+                                          const uint8_t *payload,
+                                          unsigned payload_len)
+{
+    uint8_t event[CH_MT7668_WIFI_EVENT_MAX] = { 0 };
+    unsigned rx_len = 16 + 12 + payload_len;
+    unsigned usb_len;
+    unsigned slot;
+
+    usb_len = ((rx_len + 3) & ~3u) + 4;
+    if (usb_len > sizeof(event) ||
+            s->wifi_count == CH_MT7668_WIFI_QUEUE_LEN) {
+        return;
+    }
+
+    /* HW_MAC_RX_DESC_T: byte count covers the RXD itself plus the event. */
+    ch_mt7668_put_le16(event + 0, rx_len);
+    ch_mt7668_put_le16(event + 2, 0xe000); /* RXM_RXD_PKT_TYPE_SW_EVENT */
+
+    /* WIFI_EVENT_T without its embedded RXD: length starts at u2PacketLength
+     * and covers only the event header (12 bytes) plus payload. */
+    ch_mt7668_put_le16(event + 16, 12 + payload_len);
+    ch_mt7668_put_le16(event + 18, 0xe000);
+    event[20] = event_id;
+    event[21] = seq;
+    event[22] = 1;
+    if (payload_len) {
+        memcpy(event + 28, payload, payload_len);
+    }
+
+    slot = (s->wifi_head + s->wifi_count) % CH_MT7668_WIFI_QUEUE_LEN;
+    memcpy(s->wifi_queue[slot], event, usb_len);
+    s->wifi_len[slot] = usb_len;
+    s->wifi_count++;
+}
+
+static void ch_mt7668_queue_nic_capability(ChMt7668State *s, uint8_t seq)
+{
+    uint8_t payload[116] = { 0 };
+    static const uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x76, 0x68 };
+    static const uint8_t date[16] = "2026121400000000";
+
+    ch_mt7668_put_le16(payload + 0, 0x7668); /* product id */
+    ch_mt7668_put_le16(payload + 2, 0x0001); /* firmware version */
+    ch_mt7668_put_le16(payload + 4, 0x0001); /* driver version */
+    payload[6] = 0;     /* 5 GHz enabled */
+    payload[7] = 1;     /* EEPROM/EFuse present */
+    memcpy(payload + 8, mac, sizeof(mac));
+    payload[15] = 0;    /* AC capable */
+    payload[16] = 1;    /* RF version */
+    payload[17] = 1;    /* PHY version */
+    memcpy(payload + 20, date, sizeof(date));
+    /* Feature flags are deliberately zero. In particular this prevents the
+     * driver from entering the optional NIC_CAPABILITY_V2 query path until
+     * the compact capability subset is validated. */
+    memcpy(payload + 68, "N9\0\0", 4);
+    ch_mt7668_queue_wifi_rx_event(s, 0x01, seq, payload, sizeof(payload));
+}
+
+static void ch_mt7668_handle_wifi_runtime_cmd(ChMt7668State *s,
+                                              const uint8_t *buf,
+                                              unsigned len)
+{
+    uint8_t cid, pkt_type, set_query, seq;
+
+    if (len < 40) {
+        return;
+    }
+
+    cid = buf[36];
+    pkt_type = buf[37];
+    set_query = buf[38];
+    seq = buf[39];
+
+    if (ch_mt7668_trace_enabled()) {
+        unsigned payload_len = len > 44 ? len - 44 : 0;
+        unsigned dump_len = payload_len < 24 ? payload_len : 24;
+
+        qemu_log_mask(LOG_UNIMP,
+                      "usb-mt7668: wifi cmd cid=%02x type=%02x sq=%u seq=%02x len=%u data=",
+                      cid, pkt_type, set_query, seq, len);
+        for (unsigned i = 0; i < dump_len; i++) {
+            qemu_log_mask(LOG_UNIMP, "%02x", buf[44 + i]);
+        }
+        qemu_log_mask(LOG_UNIMP, "\n");
+    }
+
+    if (cid == 0x80 && !set_query) { /* CMD_ID_GET_NIC_CAPABILITY */
+        ch_mt7668_queue_nic_capability(s, seq);
+        return;
+    }
+
+    /* Most set commands only need a sequence-matching event whose ID is not
+     * claimed by the driver's unsolicited-event table. Query payloads that
+     * need real contents are added above as the initialization sequence is
+     * characterized. */
+    ch_mt7668_queue_wifi_rx_event(s, 0, seq, NULL, 0);
+}
+
 /* Respond to the small INIT command set used by wlan_mt7668_usb during ROM
  * firmware download. This is a deterministic firmware-download facade: it
  * accepts image blocks, acknowledges command completion, and answers the
@@ -1782,6 +1885,10 @@ static void ch_mt7668_handle_wifi_init_cmd(ChMt7668State *s,
         if (len >= 72) {
             uint32_t override = ch_mt7668_le32(buf + 64);
 
+            if (ch_mt7668_trace_enabled()) {
+                qemu_log_mask(LOG_UNIMP,
+                              "usb-mt7668: wifi start override=%x\n", override);
+            }
             if (override & MT7668_START_WORKING_PDA_OPTION) {
                 s->wifi_ready_bits |= WIFI_FUNC_CR4_READY;
             } else {
@@ -1939,6 +2046,13 @@ static bool ch_mt7668_is_fw_download_packet(const uint8_t *head, size_t len)
     return pq == 0x8000 || pq == 0xf800;
 }
 
+
+static bool ch_mt7668_wifi_runtime_active(ChMt7668State *s)
+{
+    return (s->wifi_ready_bits & WIFI_FUNC_N9_DONE) &&
+           (s->wifi_ready_bits & WIFI_FUNC_CR4_READY);
+}
+
 static void ch_mt7668_handle_data(USBDevice *dev, USBPacket *p)
 {
     ChMt7668State *s = USB_MT7668(dev);
@@ -1957,7 +2071,19 @@ static void ch_mt7668_handle_data(USBDevice *dev, USBPacket *p)
              * to FIFO backpressure on the real controller, this prevents
              * the emulated asynchronous schedule from starving endpoint 0. */
             ch_mt7668_peek_packet(p, head, head_len);
-            if (!ch_mt7668_is_fw_download_packet(head, head_len)) {
+            if (!ch_mt7668_is_fw_download_packet(head, head_len) &&
+                    !(ch_mt7668_wifi_runtime_active(s) &&
+                      (ch_mt7668_le16(head + 2) & 0xf000) == 0xf000)) {
+                if (ch_mt7668_trace_enabled()) {
+                    qemu_log_mask(LOG_UNIMP,
+                                  "usb-mt7668: reject ep8 len=%zu pq=%04x ready=%x head=",
+                                  plen, ch_mt7668_le16(head + 2),
+                                  s->wifi_ready_bits);
+                    for (unsigned i = 0; i < head_len && i < 20; i++) {
+                        qemu_log_mask(LOG_UNIMP, "%02x", head[i]);
+                    }
+                    qemu_log_mask(LOG_UNIMP, "\n");
+                }
                 p->status = USB_RET_NAK;
                 return;
             }
@@ -1965,7 +2091,13 @@ static void ch_mt7668_handle_data(USBDevice *dev, USBPacket *p)
             if (plen > head_len) {
                 usb_packet_skip(p, plen - head_len);
             }
-            ch_mt7668_handle_wifi_init_cmd(s, head, head_len);
+            if (ch_mt7668_wifi_runtime_active(s) &&
+                    ch_mt7668_le16(head + 2) != 0x8000 &&
+                    ch_mt7668_le16(head + 2) != 0xf800) {
+                ch_mt7668_handle_wifi_runtime_cmd(s, head, head_len);
+            } else {
+                ch_mt7668_handle_wifi_init_cmd(s, head, head_len);
+            }
         } else {
             /* Bluetooth ACL/SCO traffic is accepted and discarded for now.
              * Keep a compact trace of ACL TX: the next implementation step is
