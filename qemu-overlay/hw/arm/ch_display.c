@@ -82,7 +82,8 @@ typedef struct ChGwinPlane {
     uint32_t dst_x, dst_y, dst_w, dst_h;
     uint32_t alpha;
     uint32_t hratio, vratio;
-    bool blend;
+    bool pixel_alpha;
+    bool premultiply;
 } ChGwinPlane;
 
 static ChDisplayState *ch_display;
@@ -272,7 +273,11 @@ static void ch_gop_read_plane(uint8_t *riu, unsigned gop, unsigned gwin,
     }
 
     p->alpha = alpha & 0xff;
-    p->blend = (alpha & 0x4000) != 0;
+    /* M7322 GOP semantics from the MStar HAL/debug code: GWIN_CTRL bit 14
+     * selects per-pixel alpha (otherwise ALPHA01[7:0] is global alpha), and
+     * ALPHA01 bit 15 selects premultiplied source-over composition. */
+    p->pixel_alpha = (ctrl & 0x4000) != 0;
+    p->premultiply = (alpha & 0x8000) != 0;
     if (!p->src_w || !p->src_h || !p->dst_w || !p->dst_h) {
         p->enabled = false;
     }
@@ -312,7 +317,8 @@ static uint64_t ch_gop_signature(ChGwinPlane *planes, size_t n)
         uint64_t vals[] = {
             p->ctrl, p->addr, p->pitch, p->src_x, p->src_y,
             p->src_w, p->src_h, p->dst_x, p->dst_y, p->dst_w,
-            p->dst_h, p->alpha, p->hratio, p->vratio, p->blend,
+            p->dst_h, p->alpha, p->hratio, p->vratio, p->pixel_alpha,
+            p->premultiply,
         };
         for (size_t j = 0; j < ARRAY_SIZE(vals); j++) {
             sig ^= vals[j] + 0x100000001b3ULL * (j + 1);
@@ -348,22 +354,33 @@ static bool ch_read_guest_iova(hwaddr addr, void *buf, hwaddr len)
 }
 
 static void ch_blend_pixel(uint32_t *dst, uint8_t r, uint8_t g, uint8_t b,
-                           unsigned alpha)
+                           unsigned alpha, bool premultiply)
 {
     uint32_t d = *dst;
     unsigned dr = (d >> 16) & 0xff;
     unsigned dg = (d >> 8) & 0xff;
     unsigned db = d & 0xff;
     unsigned inv = 255 - alpha;
+    unsigned or_, og, ob;
 
     if (alpha >= 255) {
         *dst = 0xff000000U | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
-    } else if (alpha) {
-        *dst = 0xff000000U |
-               (((r * alpha + dr * inv) / 255) << 16) |
-               (((g * alpha + dg * inv) / 255) << 8) |
-               ((b * alpha + db * inv) / 255);
+        return;
     }
+    if (!alpha) {
+        return;
+    }
+    if (premultiply) {
+        or_ = r + dr * inv / 255;
+        og = g + dg * inv / 255;
+        ob = b + db * inv / 255;
+    } else {
+        or_ = (r * alpha + dr * inv) / 255;
+        og = (g * alpha + dg * inv) / 255;
+        ob = (b * alpha + db * inv) / 255;
+    }
+    *dst = 0xff000000U | (MIN(or_, 255) << 16) |
+           (MIN(og, 255) << 8) | MIN(ob, 255);
 }
 
 static void ch_decode_yuv422_pair(const uint8_t *p, unsigned x,
@@ -433,12 +450,10 @@ static void ch_render_plane(ChDisplayState *s, ChGwinPlane *p,
             } else {
                 ch_decode_rgb(raw, p->fmt, &r, &g, &b, &a);
             }
-            if (p->blend) {
-                a = (uint8_t)((a * p->alpha) / 255);
-            } else if (p->alpha < 0xff && p->alpha) {
+            if (!p->pixel_alpha) {
                 a = p->alpha;
             }
-            ch_blend_pixel(&out[x], r, g, b, a);
+            ch_blend_pixel(&out[x], r, g, b, a, p->premultiply);
         }
     }
     g_free(row);
@@ -485,12 +500,13 @@ static void ch_display_update(void *opaque)
             qemu_log_mask(LOG_UNIMP,
                           "ch-display: gop%u gwin%u ctrl=0x%x fmt=%u"
                           " addr=0x%llx pitch=%u src=%u,%u %ux%u"
-                          " dst=%u,%u %ux%u alpha=%u hscale=0x%x vscale=0x%x blend=%u\n",
+                          " dst=%u,%u %ux%u alpha=%u hscale=0x%x vscale=0x%x pxalpha=%u premul=%u\n",
                           p->gop, p->gwin, p->ctrl, p->fmt,
                           (unsigned long long)p->addr, p->pitch,
                           p->src_x, p->src_y, p->src_w, p->src_h,
                           p->dst_x, p->dst_y, p->dst_w, p->dst_h,
-                          p->alpha, p->hratio, p->vratio, p->blend);
+                          p->alpha, p->hratio, p->vratio, p->pixel_alpha,
+                          p->premultiply);
         }
         if (!n) {
             qemu_log_mask(LOG_UNIMP, "ch-display: no enabled gwins\n");
