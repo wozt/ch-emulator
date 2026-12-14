@@ -1212,3 +1212,35 @@ the validation run; whether this is a latent stock middleware bug or an
 artifact of the synthetic test harness is still unresolved. WiFi data-path
 emulation and interactive/general-purpose Bluetooth injection remain future
 work.
+
+## 2026-12-14 — interactive Bluetooth HID injection and compact SDP records
+
+The emulated `MTKRC` peer is no longer limited to a fixed ENTER validation
+sequence. The facade now polls `/tmp/ch-bt-hid-inject` (or the path in
+`CH_USB_MT_HID_INJECT_FILE`) after the HID interrupt channel opens. Writing a
+keyboard usage such as `0x28` or `0x4f` injects boot-keyboard report ID 1;
+writing a consumer-control usage prefixed with `c`, such as `c0xe9`, injects
+consumer report ID 2. Each token produces one press followed by a release.
+`tools/ch_remote.py --bluetooth` uses this interface and maps the existing
+remote-control buttons to keyboard/consumer-control usages.
+
+Interactive validation in the stock middleware guest captured all three
+report paths on `/dev/input/event2` after starting `evgrab` and then writing
+tokens on the host:
+
+```text
+0x28  -> KEY code=0x001c(28)  value=1/0   # ENTER
+c0xe9 -> KEY code=0x0073(115) value=1/0   # VOLUMEUP
+0x4f  -> KEY code=0x006a(106) value=1/0   # RIGHT
+```
+
+The HID/PnP SDP records were also reduced to their technical attributes
+(193-byte wrapped HID record and 88-byte wrapped PnP record, instead of the
+earlier text/optional-attribute-heavy records). With these compact records
+the stock middleware stayed alive through repeated interactive key injection,
+the `MTKRC` input device remained present, and the previous glibc
+heap-corruption diagnostics did not appear. This strongly suggests that the
+earlier corruption was triggered by the oversized/verbose SDP discovery data
+in this old Bluedroid/MTK middleware, although the exact overwriting code has
+not been identified. The compact-record form is therefore kept as the
+interoperable subset required by the stock stack.

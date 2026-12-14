@@ -6,7 +6,10 @@ emulator window). Clicking a button drops the scancode byte into
 /tmp/ch-ir-inject, which the emulator picks up within one 50 ms kick
 tick and injects into the emulated IR decoder fifo.
 
-Usage: ch_remote.py [--always-on-top]
+Usage: ch_remote.py [--always-on-top] [--bluetooth]
+
+In --bluetooth mode the same buttons write HID usages to the emulated
+MTKRC Bluetooth remote injection file instead of using the IR decoder.
 """
 import os
 import sys
@@ -16,6 +19,7 @@ gi.require_version('Gtk', '3.0')
 from gi.repository import Gtk, Gdk
 
 INJECT_PATH = '/tmp/ch-ir-inject'
+BT_INJECT_PATH = '/tmp/ch-bt-hid-inject'
 
 # Scancodes from the mstar IR table (IRKEY_*). These are the bytes the
 # hardware decoder is expected to report; the guest-side mapping to
@@ -52,19 +56,47 @@ ROWS = [
 COLOR_KEYS = {'red': '#cc3333', 'green': '#33aa33',
               'yellow': '#cccc33', 'blue': '#3366cc'}
 
+# HID usages for the emulated Bluetooth keyboard/consumer-control remote.
+# Keyboard usages are written as hexadecimal numbers; consumer-control
+# usages use the same values prefixed with c (see hid-inject parsing in
+# ch_m7322.c).
+BT_KEYS = {
+    'power': 'c0x30',
+    'mute': 'c0xe2',
+    'vol+': 'c0xe9', 'vol-': 'c0xea',
+    'ch+': 'c0x9c', 'ch-': 'c0x9d',
+    '1': '0x1e', '2': '0x1f', '3': '0x20', '4': '0x21', '5': '0x22',
+    '6': '0x23', '7': '0x24', '8': '0x25', '9': '0x26', '0': '0x27',
+    'ok': '0x28', 'exit': '0x29',
+    'right': '0x4f', 'left': '0x50', 'down': '0x51', 'up': '0x52',
+    'red': '0x3a', 'green': '0x3b', 'yellow': '0x3c', 'blue': '0x3d',
+    'pgup': '0x4b', 'pgdn': '0x4e',
+    'menu': 'c0x40', 'back': 'c0x224',
+}
 
-def inject(key):
-    code = KEYS[key]
+
+def inject(key, bluetooth=False):
+    if bluetooth:
+        token = BT_KEYS.get(key)
+        if token is None:
+            print('no Bluetooth HID mapping for %s yet' % key)
+            return
+        path = BT_INJECT_PATH
+        text = token
+    else:
+        path = INJECT_PATH
+        text = '%02x' % KEYS[key]
     try:
-        with open(INJECT_PATH, 'w') as f:
-            f.write('%02x' % code)
+        with open(path, 'w') as f:
+            f.write(text)
     except OSError as exc:
         print('inject failed: %s' % exc)
 
 
 class Remote(Gtk.Window):
-    def __init__(self, on_top):
-        super().__init__(title='CHiQ Remote')
+    def __init__(self, on_top, bluetooth=False):
+        super().__init__(title='CHiQ Bluetooth Remote' if bluetooth else 'CHiQ Remote')
+        self.bluetooth = bluetooth
         self.set_resizable(False)
         self.set_border_width(6)
         if on_top:
@@ -85,7 +117,7 @@ class Remote(Gtk.Window):
                     b.get_style_context().add_provider(
                         css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
                     b.get_style_context().add_class('colorkey%s' % key)
-                b.connect('clicked', lambda _b, k=key: inject(k))
+                b.connect('clicked', lambda _b, k=key: inject(k, self.bluetooth))
                 grid.attach(b, col, rowi, width, 1)
                 col += width
 
@@ -94,5 +126,6 @@ class Remote(Gtk.Window):
 
 
 if __name__ == '__main__':
-    Remote('--always-on-top' in sys.argv or '-t' in sys.argv)
+    Remote('--always-on-top' in sys.argv or '-t' in sys.argv,
+           '--bluetooth' in sys.argv or '-b' in sys.argv)
     Gtk.main()
