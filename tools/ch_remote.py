@@ -21,36 +21,49 @@ from gi.repository import Gtk, Gdk
 INJECT_PATH = '/tmp/ch-ir-inject'
 BT_INJECT_PATH = '/tmp/ch-bt-hid-inject'
 
-# Scancodes from the mstar IR table (IRKEY_*). These are the bytes the
-# hardware decoder is expected to report; the guest-side mapping to
-# linux key events is done by the kernel IR driver / irserv.
+# Scancode low bytes from the real CHiQ U43H7L remote. The emulator
+# supplies the NEC customer bytes 0x40/0xbf and the inverted command byte;
+# the guest-side mapping to Linux key events is done by the kernel IR
+# driver / irserv.
 KEYS = {
-    'power': 0x46, 'mute': 0x5A, 'src': 0x0C, 'info': 0x14,
-    '1': 0x49, '2': 0x55, '3': 0x59, '4': 0x4D, '5': 0x51,
-    '6': 0x5D, '7': 0x48, '8': 0x54, '9': 0x58, '0': 0x50,
-    'vol+': 0x16, 'vol-': 0x15, 'ch+': 0x1F, 'ch-': 0x19,
-    'up': 0x52, 'down': 0x13, 'left': 0x06, 'right': 0x1A, 'ok': 0x0F,
-    'menu': 0x07, 'exit': 0x1B, 'back': 0x5C,
-    'red': 0x47, 'green': 0x4B, 'yellow': 0x57, 'blue': 0x5B,
-    'pgup': 0x03, 'pgdn': 0x05, 'ttx': 0x0A, 'cc': 0x09,
-    'fav': 0x08, 'audio': 0x44, 'mts': 0x41, 'clock': 0x5F,
+    # Low command byte of the real CHiQ U43H7L NEC scancode 0x40bfXX.
+    # The emulator supplies the fixed NEC header 0x40/0xbf and the inverted
+    # command byte; these values come from the complete 49-button evdev dump.
+    '0': 0x00, '1': 0x01, '2': 0x02, '3': 0x03, '4': 0x04,
+    '5': 0x05, '6': 0x06, '7': 0x07, '8': 0x08, '9': 0x09,
+    'ok': 0x0a, 'epg': 0x0b, 'settings': 0x0f,
+    'mute': 0x10, 'pmode': 0x11, 'power': 0x12,
+    'source': 0x14, 'menu': 0x15, 'info': 0x16, 'list': 0x18,
+    'up': 0x19, 'vol+': 0x1a, 'ch+': 0x1b, 'ii': 0x1c,
+    'down': 0x1d, 'vol-': 0x1e, 'ch-': 0x1f,
+    'backspace': 0x40, 'back': 0x44, 'left': 0x46, 'right': 0x47,
+    'pause': 0x48,
+    'red': 0x4a, 'green': 0x4b, 'yellow': 0x4c, 'blue': 0x4d,
+    'forward': 0x4e, 'rewind': 0x4f, 'prime': 0x50,
+    'record': 0x53, 'stop': 0x54, 'youtube': 0x55, 'next': 0x56,
+    'play': 0x57, 'netflix': 0x58, 'prev': 0x59, 'smode': 0x5a,
+    'usb': 0x5d, 'browser': 0x5f,
 }
 
 # Wide-strip layout: each row is a list of (label, key, width-in-columns)
 ROWS = [
-    [('POWER', 'power', 2), ('MUTE', 'mute', 1), ('SOURCE', 'src', 2),
-     ('INFO', 'info', 1), ('FAV', 'fav', 1), ('AUDIO', 'audio', 1),
-     ('1', '1', 1), ('2', '2', 1), ('3', '3', 1), ('4', '4', 1),
+    [('POWER', 'power', 2), ('MUTE', 'mute', 1), ('SOURCE', 'source', 2),
+     ('INFO', 'info', 1), ('MENU', 'menu', 1), ('SETTINGS', 'settings', 2),
+     ('EPG', 'epg', 1), ('LIST', 'list', 1), ('P.MODE', 'pmode', 1),
+     ('S.MODE', 'smode', 1), ('I/II', 'ii', 1),
+     ('NETFLIX', 'netflix', 2), ('YOUTUBE', 'youtube', 2),
+     ('PRIME', 'prime', 2), ('BROWSER', 'browser', 2), ('USB', 'usb', 1)],
+    [('1', '1', 1), ('2', '2', 1), ('3', '3', 1), ('4', '4', 1),
      ('5', '5', 1), ('6', '6', 1), ('7', '7', 1), ('8', '8', 1),
-     ('9', '9', 1), ('0', '0', 1)],
+     ('9', '9', 1), ('0', '0', 1),
+     ('BSP', 'backspace', 2), ('BACK', 'back', 2)],
     [('VOL+', 'vol+', 2), ('VOL-', 'vol-', 2), ('CH+', 'ch+', 2),
-     ('CH-', 'ch-', 2), ('MENU', 'menu', 2), ('HOME/OK', 'ok', 2),
-     ('BACK', 'back', 2), ('EXIT', 'exit', 2),
+     ('CH-', 'ch-', 2), ('OK', 'ok', 2),
      ('<', 'left', 1), ('^', 'up', 1), ('v', 'down', 1), ('>', 'right', 1)],
     [('RED', 'red', 2), ('GREEN', 'green', 2), ('YELLOW', 'yellow', 2),
-     ('BLUE', 'blue', 2), ('PG+', 'pgup', 1), ('PG-', 'pgdn', 1),
-     ('TTX', 'ttx', 1), ('CC', 'cc', 1), ('MTS', 'mts', 1),
-     ('CLOCK', 'clock', 2)],
+     ('BLUE', 'blue', 2), ('PLAY', 'play', 1), ('PAUSE', 'pause', 1),
+     ('STOP', 'stop', 1), ('REC', 'record', 1), ('<<', 'rewind', 1),
+     ('>>', 'forward', 1), ('|<<', 'prev', 1), ('>>|', 'next', 1)],
 ]
 
 COLOR_KEYS = {'red': '#cc3333', 'green': '#33aa33',

@@ -479,13 +479,13 @@ index bf9d3dd..26dab9d 100644
  #include "qapi/error.h"
  #include "qapi/qapi-commands-control.h"
  #include "qapi/qapi-commands-machine.h"
-@@ -2349,6 +2351,90 @@ static GtkWidget *gd_create_menu_view(GtkDisplayState *s, DisplayOptions *opts)
+@@ -2349,6 +2351,96 @@ static GtkWidget *gd_create_menu_view(GtkDisplayState *s, DisplayOptions *opts)
      return view_menu;
  }
  
 +
-+/* CHiQ emulator: infrared remote control strip. Buttons drop the mstar
-+ * IRKEY scancode byte into /tmp/ch-ir-inject; the emulated IR decoder
++/* CHiQ emulator: infrared remote control strip. Buttons drop the low
++ * CHiQ NEC command byte into /tmp/ch-ir-inject; the emulated IR receiver
 + * in hw/arm/ch_m7322.c picks it up within one 50 ms tick. Enabled with
 + * CH_REMOTE_UI=1 in the environment. */
 +typedef struct ChRemoteKey {
@@ -495,24 +495,29 @@ index bf9d3dd..26dab9d 100644
 +} ChRemoteKey;
 +
 +static const ChRemoteKey ch_remote_row1[] = {
-+    { "POWER", 0x46, 2 }, { "MUTE", 0x5a, 1 }, { "SOURCE", 0x0c, 2 },
-+    { "INFO", 0x14, 1 }, { "FAV", 0x08, 1 }, { "AUDIO", 0x44, 1 },
-+    { "1", 0x49, 1 }, { "2", 0x55, 1 }, { "3", 0x59, 1 },
-+    { "4", 0x4d, 1 }, { "5", 0x51, 1 }, { "6", 0x5d, 1 },
-+    { "7", 0x48, 1 }, { "8", 0x54, 1 }, { "9", 0x58, 1 },
-+    { "0", 0x50, 1 },
++    { "POWER", 0x12, 2 }, { "MUTE", 0x10, 1 }, { "SOURCE", 0x14, 2 },
++    { "INFO", 0x16, 1 }, { "MENU", 0x15, 1 }, { "SETTINGS", 0x0f, 2 },
++    { "EPG", 0x0b, 1 }, { "LIST", 0x18, 1 }, { "P.MODE", 0x11, 1 },
++    { "S.MODE", 0x5a, 1 }, { "I/II", 0x1c, 1 },
++    { "NETFLIX", 0x58, 2 }, { "YOUTUBE", 0x55, 2 },
++    { "PRIME", 0x50, 2 }, { "BROWSER", 0x5f, 2 }, { "USB", 0x5d, 1 },
 +};
 +static const ChRemoteKey ch_remote_row2[] = {
-+    { "VOL+", 0x16, 2 }, { "VOL-", 0x15, 2 }, { "CH+", 0x1f, 2 },
-+    { "CH-", 0x19, 2 }, { "MENU", 0x07, 2 }, { "OK", 0x0f, 2 },
-+    { "BACK", 0x5c, 2 }, { "EXIT", 0x1b, 2 },
-+    { "<", 0x06, 1 }, { "^", 0x52, 1 }, { "v", 0x13, 1 }, { ">", 0x1a, 1 },
++    { "1", 0x01, 1 }, { "2", 0x02, 1 }, { "3", 0x03, 1 },
++    { "4", 0x04, 1 }, { "5", 0x05, 1 }, { "6", 0x06, 1 },
++    { "7", 0x07, 1 }, { "8", 0x08, 1 }, { "9", 0x09, 1 },
++    { "0", 0x00, 1 }, { "BSP", 0x40, 2 }, { "BACK", 0x44, 2 },
 +};
 +static const ChRemoteKey ch_remote_row3[] = {
-+    { "RED", 0x47, 2 }, { "GREEN", 0x4b, 2 }, { "YELLOW", 0x57, 2 },
-+    { "BLUE", 0x5b, 2 }, { "PG+", 0x03, 1 }, { "PG-", 0x05, 1 },
-+    { "TTX", 0x0a, 1 }, { "CC", 0x09, 1 }, { "MTS", 0x41, 1 },
-+    { "CLOCK", 0x5f, 2 },
++    { "VOL+", 0x1a, 2 }, { "VOL-", 0x1e, 2 }, { "CH+", 0x1b, 2 },
++    { "CH-", 0x1f, 2 }, { "OK", 0x0a, 2 },
++    { "<", 0x46, 1 }, { "^", 0x19, 1 }, { "v", 0x1d, 1 }, { ">", 0x47, 1 },
++};
++static const ChRemoteKey ch_remote_row4[] = {
++    { "RED", 0x4a, 2 }, { "GREEN", 0x4b, 2 }, { "YELLOW", 0x4c, 2 },
++    { "BLUE", 0x4d, 2 }, { "PLAY", 0x57, 1 }, { "PAUSE", 0x48, 1 },
++    { "STOP", 0x54, 1 }, { "REC", 0x53, 1 }, { "<<", 0x4f, 1 },
++    { ">>", 0x4e, 1 }, { "|<<", 0x59, 1 }, { ">>|", 0x56, 1 },
 +};
 +
 +static void ch_remote_inject(GtkButton *button, gpointer data)
@@ -562,6 +567,7 @@ index bf9d3dd..26dab9d 100644
 +    ch_remote_add_row(grid, ch_remote_row1, G_N_ELEMENTS(ch_remote_row1), 0);
 +    ch_remote_add_row(grid, ch_remote_row2, G_N_ELEMENTS(ch_remote_row2), 1);
 +    ch_remote_add_row(grid, ch_remote_row3, G_N_ELEMENTS(ch_remote_row3), 2);
++    ch_remote_add_row(grid, ch_remote_row4, G_N_ELEMENTS(ch_remote_row4), 3);
 +    gtk_container_add(GTK_CONTAINER(frame), grid);
 +    gtk_box_pack_start(GTK_BOX(vbox), frame, FALSE, FALSE, 0);
 +    gtk_widget_show_all(frame);
@@ -570,7 +576,7 @@ index bf9d3dd..26dab9d 100644
  static void gd_create_menus(GtkDisplayState *s, DisplayOptions *opts)
  {
      GtkSettings *settings;
-@@ -2407,6 +2493,12 @@ static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
+@@ -2407,6 +2499,12 @@ static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
      s->menu_bar = gtk_menu_bar_new();
  
      s->free_scale = FALSE;
@@ -583,7 +589,7 @@ index bf9d3dd..26dab9d 100644
  
      /* Mostly LC_MESSAGES only. See early_gtk_display_init() for details. For
       * LC_CTYPE, we need to make sure that non-ASCII characters are considered
-@@ -2445,6 +2537,7 @@ static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
+@@ -2445,6 +2543,7 @@ static void gtk_display_init(DisplayState *ds, DisplayOptions *opts)
  
      gtk_box_pack_start(GTK_BOX(s->vbox), s->menu_bar, FALSE, TRUE, 0);
      gtk_box_pack_start(GTK_BOX(s->vbox), s->notebook, TRUE, TRUE, 0);

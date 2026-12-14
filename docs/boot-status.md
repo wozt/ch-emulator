@@ -1297,3 +1297,63 @@ AIS: SCAN -> IDLE
 `wpa_cli scan_results` is still empty because no beacon/probe-response RX
 frame is emulated yet. Scan completion is therefore validated, but visible
 AP discovery and association remain future work.
+
+## 2026-12-14 — native IR receiver emulation reaches stock tvos input
+
+The infrared remote path is now emulated with the real CHiQ NEC frame format
+rather than the earlier generic MStar one-byte key model. Virtual remote
+buttons write only the low command byte `XX` of the real scancode
+`0x40bfXX` to `/tmp/ch-ir-inject`; the facade supplies the complete frame
+`0x40, 0xbf, XX, ~XX` and raises the IR interrupt.
+
+The m7322 kernel dynamically changes the decoder interface while booting.
+The emulator tracks `REG_IR_GLHRM_NUM` mode bits [13:12] and reproduces the
+corresponding hardware-visible FIFO format:
+
+- swdecode mode: NEC pulse/space duration entries (9000/4500 us header,
+  560 us bit pulse, 560/1680 us bit spaces, LSB first);
+- fulldecode mode: the decoded command byte;
+- rawdecode mode: the four decoded frame bytes in order.
+
+This distinction is required. The stock boot first logs `HW Full Decode`,
+but after `/cusdata/config/ir/ir_config.ini` registers the two Changhong
+keymaps it switches to `HW RAW Decode`; rawdecode reads four bytes through
+`REG_IR_CKDIV_NUM_KEY_DATA` and pops the FIFO after each byte. The observed
+emulated register sequence is therefore the same as the driver expects:
+
+```text
+REG_IR_CKDIV_NUM_KEY_DATA reads: 0x40, 0xbf, cmd, ~cmd
+```
+
+All 49 physical CHiQ U43H7L remote buttons in `tools/ch_remote.py` and in
+the embedded GTK remote strip now use the authoritative low command bytes
+(`0x00`..`0x5f` sparse table), not the unrelated generic MStar table. The
+button set was checked programmatically for exactly 49 unique values with
+no missing or extra scancode byte.
+
+Validation in a stock-firmware boot used digit 1 (`0x01`), volume up
+(`0x1a`) and OK (`0x0a`). The stock kernel matched the dynamic keymap and
+tvos consumed the key:
+
+```text
+[Raw Decode] Headcode =40bf Key =1
+[Match] Keymap Name: KIR_Changhong_Keymap
+[Match 8bit Scancode] Scancode =40bf01 -----> Keycode= 2
+tvos get key
+evt.key_code:2 ... MUF_key: MVK_NUM_1
+```
+
+`event0` is already grabbed by the stock input service, so raw validation
+was captured on the forwarded `irserv-remote` device (`event1`). It shows
+the expected full scan codes and Linux key press/release pairs:
+
+```text
+MSC_SCAN value=4243201 (0x40bf01), KEY code=2   value=1/0  # KEY_1
+MSC_SCAN value=4243226 (0x40bf1a), KEY code=115 value=1/0  # KEY_VOLUMEUP
+MSC_SCAN value=4243210 (0x40bf0a), KEY code=28  value=1/0  # KEY_ENTER
+```
+
+This validates the complete native IR chain: virtual button ->
+`/tmp/ch-ir-inject` -> emulated NEC/rawdecode FIFO -> IR interrupt ->
+stock `ir_mirc` driver -> dynamic Changhong keymap -> `irserv`/tvos ->
+Linux evdev.

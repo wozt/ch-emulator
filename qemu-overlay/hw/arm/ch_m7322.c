@@ -2262,22 +2262,82 @@ static qemu_irq ch_sdio_irq;
 static qemu_irq ch_gop_irq;
 static qemu_irq ch_ir_irq;
 
-/* IR receiver model (mstar fulldecode hardware decoder interface, PM
- * register block at RIU byte offsets 0x7b00-0x7bff, u32-spread). A
- * decoded remote key appears in REG_IR_CKDIV_NUM_KEY_DATA bits [15:8]
- * (byte 0x7b51) with the FIFO-nonempty status, and raises FIQEXPL_IR_IN
- * (hwirq 34, linux irq 66 in the 1:1 SPI mapping). Keys are injected
- * from the host by dropping one hex byte into /tmp/ch-ir-inject; the
- * kick timer picks it up (<= 50 ms latency). The driver pops the fifo
- * through REG_IR_FIFO_RD_PULSE writes, which marks it empty again. */
-static bool ch_ir_pending;
-#define CH_IR_KEY_DATA_BYTE  0x7b51   /* key byte: bits [15:8] of reg 0x14 */
+/* IR receiver model (PM register block at RIU byte offsets 0x7b00-0x7bff,
+ * u32-spread). Host injection writes the low command byte of a CHiQ NEC
+ * scancode (0x40bfXX) to /tmp/ch-ir-inject. The model encodes the complete
+ * NEC frame and exposes it through the decoder interface selected by the
+ * guest: pulse/space FIFO entries in swdecode mode, the four decoded bytes
+ * 0x40,0xbf,cmd,~cmd in rawdecode mode, or the decoded command byte in
+ * fulldecode mode. FIFO-nonempty raises FIQEXPL_IR_IN (hwirq 34, linux
+ * irq 66 in the 1:1 SPI mapping); REG_IR_FIFO_RD_PULSE writes pop entries. */
+#define CH_IR_FIFO_LEN       80
+#define CH_IR_GLHRM_LO       0x7b4c   /* REG_IR_GLHRM_NUM */
+#define CH_IR_KEY_DATA_BYTE  0x7b51   /* decoded byte: bits [15:8] of reg 0x14 */
+#define CH_IR_SHOT_CNT_LO    0x7b54   /* REG_IR_SHOT_CNT_L */
 #define CH_IR_STATUS_LO      0x7b58   /* REG_IR_SHOT_CNT_H_FIFO_STATUS */
-#define CH_IR_STATUS_HI      0x7b5b
 #define CH_IR_RD_PULSE_LO    0x7b60   /* REG_IR_FIFO_RD_PULSE */
 #define CH_IR_RD_PULSE_HI    0x7b63
-#define CH_IR_FIFO_EMPTY_BIT 9        /* 0x0200 within the u32 */
 #define CH_IR_INJECT_PATH    "/tmp/ch-ir-inject"
+
+/* FIFO entries contain either a hardware pulse/space duration in counter
+ * units in bits [19:0] (bit 20 marks an IR-active pulse) or, with bit 21
+ * set, one decoded byte in bits [7:0]. The kernel chooses the software,
+ * raw-decoder or full-decoder interface through the GLHRM mode bits. */
+#define CH_IR_ENTRY_BYTE     0x200000
+#define CH_IR_ENTRY_PULSE    0x100000
+#define CH_IR_MODE_SW        1
+#define CH_IR_MODE_RAW       2
+#define CH_IR_MODE_FULL      3
+static uint32_t ch_ir_fifo[CH_IR_FIFO_LEN];
+static unsigned ch_ir_fifo_head;
+static unsigned ch_ir_fifo_count;
+static unsigned ch_ir_mode = CH_IR_MODE_FULL;
+
+static unsigned ch_ir_count_from_us(unsigned us)
+{
+    return (us * 12) / 13;
+}
+
+static void ch_ir_fifo_push(unsigned duration, bool pulse)
+{
+    if (ch_ir_fifo_count == CH_IR_FIFO_LEN) {
+        return;
+    }
+    ch_ir_fifo[(ch_ir_fifo_head + ch_ir_fifo_count) % CH_IR_FIFO_LEN] =
+        (duration & 0xfffff) | (pulse ? CH_IR_ENTRY_PULSE : 0);
+    ch_ir_fifo_count++;
+}
+
+static void ch_ir_fifo_push_byte(uint8_t byte)
+{
+    if (ch_ir_fifo_count == CH_IR_FIFO_LEN) {
+        return;
+    }
+    ch_ir_fifo[(ch_ir_fifo_head + ch_ir_fifo_count) % CH_IR_FIFO_LEN] =
+        byte | CH_IR_ENTRY_BYTE;
+    ch_ir_fifo_count++;
+}
+
+static void ch_ir_fifo_refresh(uint8_t *regs)
+{
+    uint32_t status = 0x200;
+
+    if (ch_ir_fifo_count) {
+        uint32_t entry = ch_ir_fifo[ch_ir_fifo_head];
+
+        if (entry & CH_IR_ENTRY_BYTE) {
+            regs[CH_IR_KEY_DATA_BYTE] = entry & 0xff;
+            status = 0;
+        } else {
+            uint32_t duration = entry & 0xfffff;
+            bool pulse = entry & CH_IR_ENTRY_PULSE;
+
+            ch_mt7668_put_le32(regs + CH_IR_SHOT_CNT_LO, duration & 0xffff);
+            status = ((duration >> 16) & 0xf) | (pulse ? 0 : 0x10);
+        }
+    }
+    ch_mt7668_put_le32(regs + CH_IR_STATUS_LO, status);
+}
 
 /* GOP vsync interrupt model. The MStar GFLIP driver consumes queued flip
  * commands inside the GOP vsync irq handler; with no display timing
@@ -2769,20 +2829,38 @@ static void ch_ir_poll_inject(uint8_t *regs)
         return;
     }
     if (fscanf(f, "%x", &key) == 1) {
-        if (ch_ir_pending) {
+        if (ch_ir_fifo_count) {
             qemu_log_mask(LOG_UNIMP,
                           "ch-ir: dropping key 0x%x, fifo busy\n", key);
         } else {
-            regs[CH_IR_KEY_DATA_BYTE] = key & 0xff;
-            ch_ir_pending = true;
-            qemu_log_mask(LOG_UNIMP, "ch-ir: injected key 0x%02x\n",
+            const uint8_t frame[4] = { 0x40, 0xbf, key & 0xff,
+                                       (uint8_t)~(key & 0xff) };
+
+            if (ch_ir_mode == CH_IR_MODE_SW) {
+                unsigned pulse = ch_ir_count_from_us(560);
+                unsigned bit0 = ch_ir_count_from_us(560);
+                unsigned bit1 = ch_ir_count_from_us(1680);
+
+                ch_ir_fifo_push(ch_ir_count_from_us(9000), true);
+                ch_ir_fifo_push(ch_ir_count_from_us(4500), false);
+                for (unsigned byte = 0; byte < 4; byte++) {
+                    for (unsigned bit = 0; bit < 8; bit++) {
+                        ch_ir_fifo_push(pulse, true);
+                        ch_ir_fifo_push(frame[byte] & (1u << bit) ? bit1 : bit0,
+                                        false);
+                    }
+                }
+            } else if (ch_ir_mode == CH_IR_MODE_RAW) {
+                for (unsigned byte = 0; byte < 4; byte++) {
+                    ch_ir_fifo_push_byte(frame[byte]);
+                }
+            } else {
+                ch_ir_fifo_push_byte(key & 0xff);
+            }
+            ch_ir_fifo_refresh(regs);
+            qemu_log_mask(LOG_UNIMP, "ch-ir: injected NEC key 0x%02x\n",
                           key & 0xff);
             if (ch_ir_irq) {
-                /* Level-held: qemu_irq_pulse asserts and deasserts in the
-                 * same event-loop step, so the vcpu never observes the
-                 * level and edge capture is unreliable in TCG. Holding
-                 * the line until the driver pops the fifo is safe: the
-                 * pop always follows the first handler run. */
                 qemu_set_irq(ch_ir_irq, 1);
             }
         }
@@ -3762,14 +3840,23 @@ static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                           offset, size, (uint64_t)value, ir_writes);
         }
     }
-    /* IR fifo read pulse: popping the fifo empties the one-entry
-     * software fifo. */
-    if (offset < CH_IR_RD_PULSE_HI + 1 && offset + size > CH_IR_RD_PULSE_LO) {
-        if (ch_ir_pending) {
-            qemu_log_mask(LOG_UNIMP, "ch-ir: fifo popped\n");
+    /* IR decoder mode bits live in GLHRM[13:12]. The stock kernel starts in
+     * fulldecode mode and switches to rawdecode after loading ir_config.ini. */
+    if (offset <= CH_IR_GLHRM_LO && offset + size > CH_IR_GLHRM_LO) {
+        unsigned mode = (value >> 12) & 3;
+        if (mode && mode != ch_ir_mode) {
+            qemu_log_mask(LOG_UNIMP, "ch-ir: decoder mode %u\n", mode);
+            ch_ir_mode = mode;
         }
-        ch_ir_pending = false;
-        if (ch_ir_irq) {
+    }
+    /* IR fifo read pulse: popping the fifo empties one entry. */
+    if (offset < CH_IR_RD_PULSE_HI + 1 && offset + size > CH_IR_RD_PULSE_LO) {
+        if (ch_ir_fifo_count) {
+            ch_ir_fifo_head = (ch_ir_fifo_head + 1) % CH_IR_FIFO_LEN;
+            ch_ir_fifo_count--;
+            ch_ir_fifo_refresh(ch_riu_regs);
+        }
+        if (!ch_ir_fifo_count && ch_ir_irq) {
             qemu_set_irq(ch_ir_irq, 0);
         }
     }
@@ -4315,7 +4402,7 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
     if (offset <= 0x7b59 && offset + size > 0x7b59) {
         int lane = 0x7b59 - (int)offset;
         uint64_t mask = 0x02ULL << (8 * lane);
-        if (ch_ir_pending) {
+        if (ch_ir_fifo_count) {
             value &= ~mask;
         } else {
             value |= mask;
