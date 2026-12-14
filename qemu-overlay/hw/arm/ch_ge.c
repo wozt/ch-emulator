@@ -14,6 +14,12 @@
 
 #define GE_EN              CH_GE_REG(0x00)
 #define GE_STAT            CH_GE_REG(0x07)
+#define GE_ROP2            CH_GE_REG(0x10)
+#define GE_BLEND           CH_GE_REG(0x11)
+#define GE_ALPHA           CH_GE_REG(0x12)
+#define GE_ALPHA_CONST     CH_GE_REG(0x13)
+#define GE_DFB_BLD_OP      CH_GE_REG(0x2a)
+#define GE_DFB_BLD_FLAGS   CH_GE_REG(0x2b)
 #define GE_YUV_MODE        CH_GE_REG(0x1f)
 #define GE_SRC_BASE_L      CH_GE_REG(0x20)
 #define GE_DST_BASE_L      CH_GE_REG(0x26)
@@ -133,7 +139,8 @@ static uint32_t ge_src_argb(const uint8_t *src, uint32_t pitch, unsigned fmt,
 
     if (fmt == GE_FMT_ARGB8888) {
         const uint8_t *p = row + x * 4;
-        return 0xff000000u | ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0];
+        return ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) |
+               ((uint32_t)p[1] << 8) | p[0];
     }
     if (fmt == GE_FMT_RGB565) {
         uint16_t v = row[x * 2] | ((uint16_t)row[x * 2 + 1] << 8);
@@ -197,6 +204,123 @@ static void ge_store_argb(uint8_t *dst, uint32_t pitch, unsigned fmt,
 
 static bool ge_rw_iova(hwaddr addr, void *buf, hwaddr len, bool write);
 
+#define GE_EN_BLEND_BIT      0x0004
+#define GE_EN_DFB_BLD_BIT    0x0400
+#define GE_DFB_FLAG_COLORALPHA   0x01
+#define GE_DFB_FLAG_ALPHACHANNEL 0x02
+#define GE_DFB_FLAG_COLORIZE     0x04
+#define GE_DFB_FLAG_XOR          0x40
+
+static unsigned ge_bld_factor(unsigned op, unsigned sc, unsigned dc,
+                              unsigned sa, unsigned da)
+{
+    switch (op & 0xf) {
+    case 0: /* ZERO */
+        return 0;
+    case 1: /* ONE */
+        return 255;
+    case 2: /* SRCCOLOR */
+        return sc;
+    case 3: /* INVSRCCOLOR */
+        return 255 - sc;
+    case 4: /* SRCALPHA */
+        return sa;
+    case 5: /* INVSRCALPHA */
+        return 255 - sa;
+    case 6: /* DESTALPHA */
+        return da;
+    case 7: /* INVDESTALPHA */
+        return 255 - da;
+    case 8: /* DESTCOLOR */
+        return dc;
+    case 9: /* INVDESTCOLOR */
+        return 255 - dc;
+    case 10: /* SRCALPHASAT */
+        return MIN(sa, 255 - da);
+    default:
+        return 255;
+    }
+}
+
+static unsigned ge_bld_channel(unsigned sc, unsigned dc, unsigned sa,
+                               unsigned da, unsigned srcop, unsigned dstop)
+{
+    unsigned fs = ge_bld_factor(srcop, sc, dc, sa, da);
+    unsigned fd = ge_bld_factor(dstop, sc, dc, sa, da);
+    return MIN(255, (sc * fs + dc * fd + 127) / 255);
+}
+
+/* Apply the DirectFB-style blending pair exposed by MStar GE. The firmware
+ * primarily uses three pairs: ONE/ZERO (copy), SRCALPHA/INVSRCALPHA
+ * (straight-alpha source-over), and ONE/INVSRCALPHA (premultiplied
+ * source-over). The factor evaluation is generic so less frequent pairs keep
+ * a sane approximation instead of silently becoming copies. */
+static uint32_t ge_apply_raster(uint8_t *regs, uint32_t base,
+                                uint32_t src, uint32_t dst)
+{
+    uint16_t en = ge_r16(regs, base + GE_EN);
+    uint16_t dfbop = ge_r16(regs, base + GE_DFB_BLD_OP);
+    uint16_t flags = ge_r16(regs, base + GE_DFB_BLD_FLAGS) & 0xff;
+    unsigned srcop = (dfbop >> 8) & 0xf;
+    unsigned dstop = (dfbop >> 12) & 0xf;
+    unsigned sa = (src >> 24) & 0xff;
+    unsigned da = (dst >> 24) & 0xff;
+    unsigned sr = (src >> 16) & 0xff;
+    unsigned sg = (src >> 8) & 0xff;
+    unsigned sb = src & 0xff;
+    unsigned dr = (dst >> 16) & 0xff;
+    unsigned dg = (dst >> 8) & 0xff;
+    unsigned db = dst & 0xff;
+    unsigned ca, cr, cg, cb, oa;
+
+    if (!(en & GE_EN_DFB_BLD_BIT) || !(en & GE_EN_BLEND_BIT)) {
+        return src;
+    }
+
+    ca = ge_r16(regs, base + GE_ALPHA_CONST) & 0xff;
+    cb = (ge_r16(regs, base + GE_DFB_BLD_FLAGS) >> 8) & 0xff;
+    cg = ge_r16(regs, base + CH_GE_REG(0x2c)) & 0xff;
+    cr = (ge_r16(regs, base + CH_GE_REG(0x2c)) >> 8) & 0xff;
+
+    if (!(flags & GE_DFB_FLAG_ALPHACHANNEL)) {
+        sa = 0xff;
+    }
+    if (flags & GE_DFB_FLAG_COLORALPHA) {
+        sa = (sa * ca + 127) / 255;
+    }
+    if (flags & GE_DFB_FLAG_COLORIZE) {
+        sr = (sr * cr + 127) / 255;
+        sg = (sg * cg + 127) / 255;
+        sb = (sb * cb + 127) / 255;
+    }
+
+    if (flags & GE_DFB_FLAG_XOR) {
+        return 0xff000000u |
+               (((sr ^ dr) & 0xff) << 16) |
+               (((sg ^ dg) & 0xff) << 8) |
+               ((sb ^ db) & 0xff);
+    }
+
+    /* Alpha is not a colour channel in the usual DirectFB source-over cases:
+     * straight and premultiplied alpha-over both converge to the normal
+     * Porter-Duff coverage alpha. For the remaining factor pairs use the
+     * generic factor equation as an approximation. */
+    if ((srcop == 4 || srcop == 1) && dstop == 5) {
+        oa = MIN(255, sa + (da * (255 - sa) + 127) / 255);
+    } else {
+        unsigned fa_s = srcop == 2 || srcop == 3 ? sa :
+                        ge_bld_factor(srcop, sa, da, sa, da);
+        unsigned fa_d = dstop == 2 || dstop == 3 ? da :
+                        ge_bld_factor(dstop, sa, da, sa, da);
+        oa = MIN(255, (sa * fa_s + da * fa_d + 127) / 255);
+    }
+
+    return (oa << 24) |
+           (ge_bld_channel(sr, dr, sa, da, srcop, dstop) << 16) |
+           (ge_bld_channel(sg, dg, sa, da, srcop, dstop) << 8) |
+           ge_bld_channel(sb, db, sa, da, srcop, dstop);
+}
+
 static void ge_bitblt(uint8_t *regs, uint32_t base)
 {
     uint32_t srca = ge_addr32(regs, base, GE_SRC_BASE_L);
@@ -247,6 +371,8 @@ static void ge_bitblt(uint8_t *regs, uint32_t base)
             for (int x = 0; x < dw; x++) {
                 int sx = sx0 + (int)(((int64_t)x * sw) / dw);
                 uint32_t p = ge_src_argb(src, spit, sfmt, yuv_order, sx, sy);
+                uint32_t old = ge_src_argb(dst, dpit, dfmt, 0, dx + x, dy + y);
+                p = ge_apply_raster(regs, base, p, old);
                 ge_store_argb(dst, dpit, dfmt, dx + x, dy + y, p);
             }
         }
@@ -290,7 +416,10 @@ static void ge_rectfill(uint8_t *regs, uint32_t base)
     if (ge_rw_iova(dsta, dst, len, false)) {
         for (int y = 0; y < dh; y++) {
             for (int x = 0; x < dw; x++) {
-                ge_store_argb(dst, dpit, dfmt, dx + x, dy + y, color);
+                uint32_t old = ge_src_argb(dst, dpit, dfmt, 0,
+                                           dx + x, dy + y);
+                uint32_t out = ge_apply_raster(regs, base, color, old);
+                ge_store_argb(dst, dpit, dfmt, dx + x, dy + y, out);
             }
         }
         ge_rw_iova(dsta, dst, len, true);
@@ -300,10 +429,55 @@ static void ge_rectfill(uint8_t *regs, uint32_t base)
     g_free(dst);
 }
 
+static void ge_note_pipeline_state(uint8_t *regs, uint32_t base,
+                                   unsigned prim)
+{
+    static GHashTable *seen;
+    static GMutex seen_lock;
+    uint16_t en = ge_r16(regs, base + GE_EN);
+    uint16_t rop2 = ge_r16(regs, base + GE_ROP2);
+    uint16_t blend = ge_r16(regs, base + GE_BLEND);
+    uint16_t alpha = ge_r16(regs, base + GE_ALPHA);
+    uint16_t aconst = ge_r16(regs, base + GE_ALPHA_CONST);
+    uint16_t dfbop = ge_r16(regs, base + GE_DFB_BLD_OP);
+    uint16_t dfbflags = ge_r16(regs, base + GE_DFB_BLD_FLAGS);
+    char *key;
+
+    /* Most stock operations are plain copies. Log each distinct raster
+     * pipeline state once so unsupported modes can be implemented from
+     * real firmware traffic instead of guessed register semantics. */
+    if (!(en & 0x1fff) && !(rop2 & 0xf) && !(blend & 0xff0f) &&
+        !(alpha & 0x1f00) && !(aconst & 0xff)) {
+        return;
+    }
+    g_mutex_lock(&seen_lock);
+    if (!seen) {
+        seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    key = g_strdup_printf("%u:%x:%x:%x:%x:%x:%x:%x", prim, en, rop2,
+                          blend, alpha, aconst, dfbop, dfbflags);
+    if (g_hash_table_contains(seen, key)) {
+        g_free(key);
+    } else {
+        g_hash_table_insert(seen, key, GINT_TO_POINTER(1));
+        qemu_log_mask(LOG_UNIMP,
+                      "ch-ge0: pipe prim=%u en=0x%x rop2=0x%x blend=0x%x alpha=0x%x aconst=0x%x dfbop=0x%x dfbflags=0x%x\n",
+                      prim, en, rop2, blend, alpha, aconst, dfbop,
+                      dfbflags);
+    }
+    g_mutex_unlock(&seen_lock);
+}
+
 static void ge_execute(uint8_t *regs, uint32_t base)
 {
-    unsigned prim = (ge_r16(regs, base + GE_CMD) >> 4) & 7;
+    static GMutex exec_lock;
+    unsigned prim;
 
+    /* The real engine consumes one command stream; concurrent vCPU writes
+     * must not interleave two software raster operations. */
+    g_mutex_lock(&exec_lock);
+    prim = (ge_r16(regs, base + GE_CMD) >> 4) & 7;
+    ge_note_pipeline_state(regs, base, prim);
     if (prim == GE_PRIM_BITBLT) {
         ge_bitblt(regs, base);
     } else if (prim == GE_PRIM_RECT) {
@@ -314,6 +488,7 @@ static void ge_execute(uint8_t *regs, uint32_t base)
      * CMDQ1 (bits 7:3) and CMDQ2 (bits 15:11) fields before treating a
      * flip tag as consumed. */
     ge_w16(regs, base + GE_STAT, (16U << 11) | (16U << 3));
+    g_mutex_unlock(&exec_lock);
 }
 
 void ch_ge_write(uint8_t *regs, hwaddr offset, uint64_t value,

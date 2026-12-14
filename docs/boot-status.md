@@ -1387,3 +1387,30 @@ Visual validation in a stock boot shows the UHD warning/notification text and
 the settings menu correctly scaled and positioned. The remaining menu defects
 are localized in icon/glyph composition and are being investigated in the GE
 2D pipeline (alpha/blending/color-key), not in basic GOP scanout geometry.
+
+## 2026-12-14 — GE DirectFB alpha blending repairs stock menu composition
+
+The GE raster model now implements the DirectFB-style blending controls used
+by the stock graphics stack. Real firmware traffic showed three dominant
+source/destination factor pairs:
+
+```text
+dfbop=0x0100  ONE / ZERO                  copy
+dfbop=0x5400  SRCALPHA / INVSRCALPHA      straight-alpha source-over
+dfbop=0x5100  ONE / INVSRCALPHA           premultiplied source-over
+```
+
+ARGB8888 source decoding now preserves the alpha channel instead of forcing
+all pixels opaque. Bitblt and rectangle primitives evaluate the programmed
+blending factors against the existing destination pixel, including the usual
+Porter-Duff coverage alpha for source-over operations. DFB colour-alpha,
+colour modulation and XOR flags have initial handling; the dominant menu path
+uses alpha-channel blending (`dfbflags & 0x0a`). GE execution is serialized
+like the real single command stream, and distinct raster pipeline states are
+logged once for future hardware-coverage work.
+
+Visual validation in a stock boot is significant: the settings sidebar is now
+translucent dark rather than an opaque white strip, and transparent icon and
+radio-button artwork renders correctly (speaker, Radio, subtitle, football
+and settings glyphs). This confirms that the remaining pre-Mali menu problems
+were in the 2D GE/GOP pipeline, not missing 3D acceleration.
