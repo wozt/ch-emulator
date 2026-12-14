@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <EGL/egl.h>
@@ -168,12 +169,49 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
     const uint8_t *in = req;
     uint8_t *out = rsp;
     static uint8_t seen[4096];
+    static uint64_t op_counts[4096];
+    static uint64_t op_req_bytes[4096];
+    static uint64_t readpixel_bytes;
+    static time_t last_stats;
     (void)req_len;
 
     pthread_mutex_lock(&gl_lock);
-    if (opcode < sizeof(seen) && !seen[opcode]) {
-        seen[opcode] = 1;
-        fprintf(stderr, "ch-gpu-host: first opcode %u len=%u\n", opcode, req_len);
+    if (opcode < sizeof(seen)) {
+        op_counts[opcode]++;
+        op_req_bytes[opcode] += req_len;
+        if (!seen[opcode]) {
+            seen[opcode] = 1;
+            fprintf(stderr, "ch-gpu-host: first opcode %u len=%u\n", opcode, req_len);
+        }
+        if (opcode == CHGP_OP_GL_READ_PIXELS && req_len >= 28) {
+            uint32_t pixbytes = (uint32_t)req[24] | ((uint32_t)req[25] << 8) |
+                                ((uint32_t)req[26] << 16) | ((uint32_t)req[27] << 24);
+            uint32_t w = (uint32_t)req[8] | ((uint32_t)req[9] << 8) |
+                         ((uint32_t)req[10] << 16) | ((uint32_t)req[11] << 24);
+            uint32_t h = (uint32_t)req[12] | ((uint32_t)req[13] << 8) |
+                         ((uint32_t)req[14] << 16) | ((uint32_t)req[15] << 24);
+            readpixel_bytes += pixbytes;
+            if (op_counts[opcode] <= 8 || !(op_counts[opcode] % 60))
+                fprintf(stderr, "ch-gpu-host: readpix count=%llu %ux%u bytes=%u\n",
+                        (unsigned long long)op_counts[opcode], w, h, pixbytes);
+        }
+        time_t now = time(NULL);
+        if (now - last_stats >= 5) {
+            last_stats = now;
+            fprintf(stderr,
+                    "ch-gpu-host: stats eglswap=%llu drawA=%llu drawE=%llu readpix=%llu bufdata=%llu teximg=%llu texsub=%llu compile=%llu link=%llu useprog=%llu rpbytes=%llu\n",
+                    (unsigned long long)op_counts[CHGP_OP_EGL_SWAP_BUFFERS],
+                    (unsigned long long)op_counts[CHGP_OP_GLDRAWARRAYS],
+                    (unsigned long long)op_counts[CHGP_OP_GLDRAWELEMENTS],
+                    (unsigned long long)op_counts[CHGP_OP_GL_READ_PIXELS],
+                    (unsigned long long)op_counts[CHGP_OP_GL_BUFFER_DATA],
+                    (unsigned long long)op_counts[CHGP_OP_GL_TEX_IMAGE_2D],
+                    (unsigned long long)op_counts[CHGP_OP_GL_TEX_SUB_IMAGE_2D],
+                    (unsigned long long)op_counts[CHGP_OP_GLCOMPILESHADER],
+                    (unsigned long long)op_counts[CHGP_OP_GLLINKPROGRAM],
+                    (unsigned long long)op_counts[CHGP_OP_GLUSEPROGRAM],
+                    (unsigned long long)readpixel_bytes);
+        }
     }
     switch (opcode) {
     case CHGP_OP_PING:

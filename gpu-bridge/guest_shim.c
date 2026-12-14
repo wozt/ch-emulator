@@ -182,6 +182,120 @@ static void debug(const char *name)
     fprintf(stderr, "ch-gpu-shim: %s\n", name);
 }
 
+extern void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
+                         GLenum format, GLenum type, void *pixels);
+
+#define DSPF_RGB32_VALUE 0x00400c03u
+#define DSPF_ARGB_VALUE  0x00418c04u
+
+struct guest_window_surface {
+    void *native;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+};
+
+static struct guest_window_surface window_surfaces[4096];
+
+typedef int (*dfb_get_size_fn)(void *thiz, int *width, int *height);
+typedef int (*dfb_get_format_fn)(void *thiz, uint32_t *format);
+typedef int (*dfb_lock_fn)(void *thiz, uint32_t flags, void **ptr, int *pitch);
+typedef int (*dfb_unlock_fn)(void *thiz);
+typedef int (*dfb_flip_fn)(void *thiz, const void *region, uint32_t flags);
+
+static int dfb_surface_get_size(void *surface, uint32_t *width, uint32_t *height)
+{
+    void **slots = (void **)surface;
+    int w = 0, h = 0;
+    dfb_get_size_fn fn;
+    if (!surface) return -1;
+    fn = (dfb_get_size_fn)slots[6];
+    if (!fn || fn(surface, &w, &h)) return -1;
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return -1;
+    *width = (uint32_t)w;
+    *height = (uint32_t)h;
+    return 0;
+}
+
+static uint32_t dfb_surface_get_format(void *surface)
+{
+    void **slots = (void **)surface;
+    uint32_t format = 0;
+    dfb_get_format_fn fn;
+    if (!surface) return 0;
+    fn = (dfb_get_format_fn)slots[8];
+    if (!fn || fn(surface, &format)) return 0;
+    return format;
+}
+
+static void present_to_dfb_surface(struct guest_window_surface *window)
+{
+    void **slots;
+    dfb_lock_fn lock_fn;
+    dfb_unlock_fn unlock_fn;
+    dfb_flip_fn flip_fn;
+    uint8_t *pixels = NULL, *dst = NULL;
+    uint32_t width, height, bytes;
+    int pitch = 0;
+    int rc;
+
+    if (!window || !window->native) return;
+    width = window->width;
+    height = window->height;
+    if (!width || !height || width > 4096 || height > 4096) return;
+    bytes = width * height * 4u;
+    if (!bytes || bytes > CHGP_MAX_PAYLOAD) return;
+    pixels = malloc(bytes);
+    if (!pixels) return;
+
+    /* Mesa exposes GL_BGRA_EXT readback, which is exactly the little-endian
+       memory layout of DirectFB DSPF_ARGB. Keeping this as a row copy avoids
+       a per-pixel swizzle on the emulated ARM CPU. */
+    glReadPixels(0, 0, (GLint)width, (GLint)height, 0x80e1, 0x1401, pixels);
+
+    slots = (void **)window->native;
+    lock_fn = (dfb_lock_fn)slots[13];
+    unlock_fn = (dfb_unlock_fn)slots[15];
+    flip_fn = (dfb_flip_fn)slots[16];
+    if (!lock_fn || !unlock_fn || !flip_fn) {
+        free(pixels);
+        return;
+    }
+    rc = lock_fn(window->native, 2, (void **)&dst, &pitch); /* DSLF_WRITE */
+    {
+        static unsigned lock_log_count;
+        if (lock_log_count < 8) {
+            lock_log_count++;
+            fprintf(stderr, "ch-gpu-shim: dfb lock rc=%d dst=%p pitch=%d %ux%u native=%p\n",
+                    rc, dst, pitch, width, height, window->native);
+        }
+    }
+    if (!rc && dst && pitch) {
+        for (uint32_t y = 0; y < height; y++) {
+            const uint8_t *src = pixels + (height - 1u - y) * width * 4u;
+            uint8_t *out = dst + y * (uint32_t)pitch;
+            memcpy(out, src, width * 4u);
+        }
+        {
+            static unsigned present_log_count;
+            if (present_log_count < 4) {
+                present_log_count++;
+                fprintf(stderr,
+                        "ch-gpu-shim: present %ux%u pitch=%d first=%02x%02x%02x%02x mid=%02x%02x%02x%02x\n",
+                        width, height, pitch,
+                        pixels[0], pixels[1], pixels[2], pixels[3],
+                        pixels[(height / 2) * width * 4u + (width / 2) * 4u],
+                        pixels[(height / 2) * width * 4u + (width / 2) * 4u + 1u],
+                        pixels[(height / 2) * width * 4u + (width / 2) * 4u + 2u],
+                        pixels[(height / 2) * width * 4u + (width / 2) * 4u + 3u]);
+            }
+        }
+        unlock_fn(window->native);
+        flip_fn(window->native, NULL, 0);
+    }
+    free(pixels);
+}
+
 EGLint eglGetError(void)
 {
     uint32_t e = thread_egl_error;
@@ -422,9 +536,17 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config,
     uint8_t *p = req;
     const uint8_t *in;
     uint32_t len = 0, result;
-    uint32_t width = 1280, height = 720;
-    (void)display; (void)window; (void)attrs;
+    uint32_t width = 1280, height = 720, format = 0;
+    (void)display; (void)attrs;
     debug("eglCreateWindowSurface");
+    if (window && !dfb_surface_get_size(window, &width, &height)) {
+        format = dfb_surface_get_format(window);
+    } else {
+        width = 1280;
+        height = 720;
+    }
+    fprintf(stderr, "ch-gpu-shim: window surface native=%p %ux%u format=%x\n",
+            window, width, height, format);
     chgp_put32(&p, (uint32_t)(uintptr_t)config);
     chgp_put32(&p, width);
     chgp_put32(&p, height);
@@ -436,6 +558,13 @@ EGLSurface eglCreateWindowSurface(EGLDisplay display, EGLConfig config,
     result = chgp_get32(&in);
     egl_error_from(&in);
     free(rsp);
+    if (result && result < sizeof(window_surfaces) / sizeof(window_surfaces[0])) {
+        window_surfaces[result].native = window;
+        window_surfaces[result].width = width;
+        window_surfaces[result].height = height;
+        window_surfaces[result].format = format;
+    }
+    fprintf(stderr, "ch-gpu-shim: window surface id=%u native=%p\n", result, window);
     return (EGLSurface)(uintptr_t)result;
 }
 
@@ -452,6 +581,14 @@ EGLBoolean eglDestroySurface(EGLDisplay display, EGLSurface surface)
     result = chgp_get32(&in);
     egl_error_from(&in);
     free(rsp);
+    {
+        uint32_t id = (uint32_t)(uintptr_t)surface;
+        if (result && id < sizeof(window_surfaces) / sizeof(window_surfaces[0])) {
+            fprintf(stderr, "ch-gpu-shim: destroy surface id=%u native=%p\n",
+                    id, window_surfaces[id].native);
+            window_surfaces[id].native = NULL;
+        }
+    }
     return result ? 1 : 0;
 }
 
@@ -477,9 +614,30 @@ EGLBoolean eglSwapBuffers(EGLDisplay display, EGLSurface surface)
     uint8_t *p = req;
     const uint8_t *in;
     uint32_t len = 0, result;
+    uint32_t id = (uint32_t)(uintptr_t)surface;
     (void)display;
     debug("eglSwapBuffers");
-    chgp_put32(&p, (uint32_t)(uintptr_t)surface);
+    {
+        static unsigned swap_counts[4096];
+        unsigned count = 0;
+        if (id < sizeof(swap_counts) / sizeof(swap_counts[0]))
+            count = ++swap_counts[id];
+        if (count <= 2 || (count && !(count % 60))) {
+            fprintf(stderr, "ch-gpu-shim: swap id=%u count=%u native=%p\n", id, count,
+                    id < sizeof(window_surfaces) / sizeof(window_surfaces[0]) ?
+                    window_surfaces[id].native : NULL);
+        }
+    }
+    {
+        static int direct_present = -1;
+        if (direct_present < 0)
+            direct_present = getenv("CHGP_NO_DIRECT_PRESENT") ? 0 : 1;
+        if (direct_present &&
+            id < sizeof(window_surfaces) / sizeof(window_surfaces[0]) &&
+            window_surfaces[id].native)
+            present_to_dfb_surface(&window_surfaces[id]);
+    }
+    chgp_put32(&p, id);
     if (rpc_call(CHGP_OP_EGL_SWAP_BUFFERS, req, 4, &rsp, &len) || len < 8) return 0;
     in = rsp;
     result = chgp_get32(&in);
