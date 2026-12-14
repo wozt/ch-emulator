@@ -2,12 +2,15 @@
 
 /* Minimal Mali-470 (Utgard) register facade. The stock MStar r8p0 kernel
  * module discovers a three-PP configuration in the physical resource window
- * at 0xfd340000. This model implements the management/reset/MMU semantics
- * needed by that driver; it does not yet interpret GPU command lists. */
+ * at 0xfd340000. MStar does not map offsets above 0xffff linearly: its
+ * mali_hw_core_create() uses bit 16 as a bank bit shifted to bit 17, so the
+ * broadcast blocks live at 0x23000..0x27100 rather than 0x13000..0x17100.
+ * This model implements the management/reset/MMU semantics needed by that
+ * driver; it does not yet interpret GPU command lists. */
 
 #define CH_MALI_BASE 0xfd340000ULL
 #define CH_MALI_RIU_BASE 0x1f340000ULL
-#define CH_MALI_SIZE 0x18000ULL
+#define CH_MALI_SIZE 0x28000ULL
 #define CH_MALI_NREG (CH_MALI_SIZE / 4)
 
 #define MALI_GP_RESET_COMPLETED (1U << 19)
@@ -31,13 +34,13 @@ typedef struct ChMaliState {
 } ChMaliState;
 
 static const hwaddr ch_mali_pp_bases[] = {
-    0x8000, 0xa000, 0xc000, 0x16000,
+    0x8000, 0xa000, 0xc000, 0x26000,
 };
 static const hwaddr ch_mali_real_pp_bases[] = {
     0x8000, 0xa000, 0xc000,
 };
 static const hwaddr ch_mali_mmu_bases[] = {
-    0x3000, 0x4000, 0x5000, 0x6000, 0x15000,
+    0x3000, 0x4000, 0x5000, 0x6000, 0x25000,
 };
 static const hwaddr ch_mali_real_pp_mmu_bases[] = {
     0x4000, 0x5000, 0x6000,
@@ -133,11 +136,11 @@ static void ch_mali_write_reg(ChMaliState *s, hwaddr off, uint32_t v,
 static void ch_mali_mirror_write(ChMaliState *s, hwaddr base, hwaddr reg,
                                  uint32_t v)
 {
-    if (base == 0x16000) {
+    if (base == 0x26000) {
         for (unsigned i = 0; i < ARRAY_SIZE(ch_mali_real_pp_bases); i++) {
             ch_mali_write_reg(s, ch_mali_real_pp_bases[i] + reg, v, true);
         }
-    } else if (base == 0x15000) {
+    } else if (base == 0x25000) {
         for (unsigned i = 0; i < ARRAY_SIZE(ch_mali_real_pp_mmu_bases); i++) {
             ch_mali_write_reg(s, ch_mali_real_pp_mmu_bases[i] + reg, v, true);
         }
@@ -286,41 +289,56 @@ static void ch_mali_write_reg(ChMaliState *s, hwaddr off, uint32_t v,
 static uint64_t ch_mali_read(void *opaque, hwaddr offset, unsigned size)
 {
     ChMaliState *s = opaque;
-    hwaddr base = ch_mali_pp_bank(offset);
+    hwaddr base, roff = offset;
     uint32_t v;
 
     if (!size || (offset + size) > CH_MALI_SIZE) {
         return 0;
     }
 
-    if (base != (hwaddr)-1 && offset - base == 0x1000) {
+    /* The broadcast blocks are write fan-out/read aggregate windows. Since
+     * all real cores receive the same broadcast writes, PP0 (or its MMU) is
+     * a valid readback representative and matches the virtual-core usage in
+     * the Utgard driver. */
+    base = ch_mali_pp_bank(offset);
+    if (base == 0x26000) {
+        roff = 0x8000 + (offset - 0x26000);
+    }
+    base = ch_mali_mmu_bank(offset);
+    if (base == 0x25000) {
+        roff = 0x4000 + (offset - 0x25000);
+    }
+
+    base = ch_mali_pp_bank(roff);
+    if (base != (hwaddr)-1 && roff - base == 0x1000) {
         /* Product ID 0xcf08 in bits [31:16], r0p0 in the low half. */
         v = 0xcf080000U;
-    } else if (base != (hwaddr)-1 && offset - base == 0x102c) {
+    } else if (base != (hwaddr)-1 && roff - base == 0x102c) {
         v = ch_mali_reg_read(s, base + 0x1020) &
             ch_mali_reg_read(s, base + 0x1028);
-    } else if ((base = ch_mali_mmu_bank(offset)) != (hwaddr)-1 &&
-               offset - base == 0x20) {
+    } else if ((base = ch_mali_mmu_bank(roff)) != (hwaddr)-1 &&
+               roff - base == 0x20) {
         v = ch_mali_reg_read(s, base + 0x14) &
             ch_mali_reg_read(s, base + 0x1c);
-    } else if (offset == 0x0030) {
+    } else if (roff == 0x0030) {
         v = ch_mali_reg_read(s, 0x24) & ch_mali_reg_read(s, 0x2c);
-    } else if (offset == 0x006c) {
+    } else if (roff == 0x006c) {
         /* GP uses the Mali-450 geometry block ID even on Mali-470. */
         v = 0x0d070000U;
-    } else if (offset == 0x1004) {
+    } else if (roff == 0x1004) {
         /* Plausible single 128 KiB, 4-way, 64-byte-line, 128-bit L2. Only
          * informative: the driver reads it solely for a debug message. */
         v = (7U << 24) | (17U << 16) | (2U << 8) | 6U;
-    } else if (offset == 0x1008) {
+    } else if (roff == 0x1008) {
         v = 0; /* L2 command interface idle */
     } else {
-        v = ch_mali_reg_read(s, offset & ~3ULL);
+        v = ch_mali_reg_read(s, roff & ~3ULL);
     }
 
     s->reads++;
     if (getenv("CH_TRACE_MALI") &&
-        (s->reads <= 128 || !(s->reads & (s->reads - 1)))) {
+        (offset >= 0x23000 || s->reads <= 128 ||
+         !(s->reads & (s->reads - 1)))) {
         qemu_log_mask(LOG_UNIMP, "ch-mali: read off=0x%" HWADDR_PRIx
                       " size=%u value=0x%08x\n", offset, size, v);
     }
@@ -337,7 +355,8 @@ static void ch_mali_write(void *opaque, hwaddr offset, uint64_t value,
     }
     s->writes++;
     if (getenv("CH_TRACE_MALI") &&
-        (s->writes <= 256 || !(s->writes & (s->writes - 1)))) {
+        (offset >= 0x23000 || s->writes <= 256 ||
+         !(s->writes & (s->writes - 1)))) {
         qemu_log_mask(LOG_UNIMP, "ch-mali: write off=0x%" HWADDR_PRIx
                       " size=%u value=0x%08" PRIx64 "\n", offset, size, value);
     }
