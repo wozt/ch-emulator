@@ -2,7 +2,8 @@
 set -eu
 cd "$(dirname "$0")"
 mkdir -p build/soft-include/gnu
-cc -O2 -Wall -Wextra -o build/ch-gpu-host host_server.c -lEGL -lGLESv2 -lpthread
+python3 gen_gles.py
+cc -O2 -Wall -Wextra -Ibuild -o build/ch-gpu-host host_server.c -lEGL -lGLESv2 -lpthread
 # The stock rootfs uses the ARM soft-float PCS. The installed cross libc is
 # hard-float only, so compile the shim itself as soft-float with clang and
 # merely link against the hard-float libc for integer/pointer-only POSIX APIs.
@@ -11,7 +12,7 @@ cp /usr/arm-linux-gnueabihf/include/gnu/stubs-hard.h \
 clang --target=armv7-unknown-linux-gnueabihf -march=armv7-a \
     -mfloat-abi=soft -fPIC -O2 -Wall -Wextra \
     -Ibuild/soft-include --sysroot=/usr/arm-linux-gnueabihf \
-    -c guest_shim.c -o build/guest_shim.o
+    -c guest_shim.c -o build/guest_shim.o -Ibuild
 arm-linux-gnueabihf-gcc -shared -fPIC -Wl,--no-warn-mismatch \
     -o build/libMali.so build/guest_shim.o
 if command -v patchelf >/dev/null 2>&1; then
