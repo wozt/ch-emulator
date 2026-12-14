@@ -32,6 +32,9 @@
 #define GOP_STRCH_VSZ    0x31
 #define GOP_STRCH_HSTR   0x32
 #define GOP_STRCH_VSTR   0x34
+#define GOP_HSTRCH       0x35
+#define GOP_VSTRCH       0x36
+#define GOP_SCALE_UNIT   0x1000U
 
 #define GW_CTRL          0x00
 #define GW_RBLK_L        0x01
@@ -78,6 +81,7 @@ typedef struct ChGwinPlane {
     uint32_t src_x, src_y, src_w, src_h;
     uint32_t dst_x, dst_y, dst_w, dst_h;
     uint32_t alpha;
+    uint32_t hratio, vratio;
     bool blend;
 } ChGwinPlane;
 
@@ -180,6 +184,16 @@ static unsigned ch_format_bpp(uint32_t fmt)
     }
 }
 
+static uint32_t ch_scaled_extent(uint32_t input, uint32_t ratio)
+{
+    if (!input || !ratio || ratio == GOP_SCALE_UNIT) {
+        return input;
+    }
+    /* MStar programs ratio = input * 0x1000 / output. Recover the output
+     * extent in output pixels, rounded to the nearest integer. */
+    return (uint32_t)(((uint64_t)input * GOP_SCALE_UNIT + ratio / 2) / ratio);
+}
+
 static void ch_gop_read_plane(uint8_t *riu, unsigned gop, unsigned gwin,
                               unsigned ctrl_bank, unsigned gwin_bank,
                               ChGwinPlane *p)
@@ -236,9 +250,20 @@ static void ch_gop_read_plane(uint8_t *riu, unsigned gop, unsigned gwin,
     p->src_h = vend > vstr ? (uint32_t)(vend - vstr) : 0;
 
     p->dst_x = ch_gop_reg16(riu, cb + GOP_STRCH_HSTR * 2);
-    p->dst_w = (uint32_t)ch_gop_reg16(riu, cb + GOP_STRCH_HSZ * 2) * 2;
     p->dst_y = ch_gop_reg16(riu, cb + GOP_STRCH_VSTR * 2);
-    p->dst_h = ch_gop_reg16(riu, cb + GOP_STRCH_VSZ * 2);
+    p->hratio = ch_gop_reg16(riu, cb + GOP_HSTRCH * 2);
+    p->vratio = ch_gop_reg16(riu, cb + GOP_VSTRCH * 2);
+    /* STRCH_HSZ/VSZ describe the pre-scaler stretch window, not the final
+     * output size. The MStar API example is 960x540 -> 1920x1080: ratios
+     * are programmed from source/destination while the stretch window keeps
+     * the source size. Apply HSTRCH/VSTRCH to recover the true output
+     * extent. */
+    p->dst_w = ch_scaled_extent(
+        (uint32_t)ch_gop_reg16(riu, cb + GOP_STRCH_HSZ * 2) * 2,
+        p->hratio);
+    p->dst_h = ch_scaled_extent(
+        ch_gop_reg16(riu, cb + GOP_STRCH_VSZ * 2),
+        p->vratio);
     if (!p->dst_w) {
         p->dst_w = p->src_w;
     }
@@ -257,18 +282,19 @@ static size_t ch_gop_collect(ChDisplayState *s, ChGwinPlane *planes,
                              size_t max_planes)
 {
     static const struct {
-        unsigned ctrl_bank, gwin_bank, count;
+        unsigned gop, ctrl_bank, gwin_bank, count;
     } engines[] = {
-        { 6, 7, 1 }, /* GOP2 / 1G, normally bottom-most OSD plane */
-        { 3, 4, 2 }, /* GOP1 / 2G */
-        { 0, 1, 2 }, /* GOP0 / 4G */
+        { 2, 6, 7, 1 }, /* GOP2 / 1G, normally bottom-most OSD plane */
+        { 1, 3, 4, 2 }, /* GOP1 / 2G */
+        { 0, 0, 1, 2 }, /* GOP0 / 4G */
     };
     size_t n = 0;
 
     for (size_t e = 0; e < ARRAY_SIZE(engines) && n < max_planes; e++) {
         for (unsigned w = 0; w < engines[e].count && n < max_planes; w++) {
-            ch_gop_read_plane(s->riu, e, w, engines[e].ctrl_bank,
-                              engines[e].gwin_bank, &planes[n]);
+            ch_gop_read_plane(s->riu, engines[e].gop, w,
+                              engines[e].ctrl_bank, engines[e].gwin_bank,
+                              &planes[n]);
             if (planes[n].enabled) {
                 n++;
             }
@@ -286,7 +312,7 @@ static uint64_t ch_gop_signature(ChGwinPlane *planes, size_t n)
         uint64_t vals[] = {
             p->ctrl, p->addr, p->pitch, p->src_x, p->src_y,
             p->src_w, p->src_h, p->dst_x, p->dst_y, p->dst_w,
-            p->dst_h, p->alpha, p->blend,
+            p->dst_h, p->alpha, p->hratio, p->vratio, p->blend,
         };
         for (size_t j = 0; j < ARRAY_SIZE(vals); j++) {
             sig ^= vals[j] + 0x100000001b3ULL * (j + 1);
@@ -377,7 +403,7 @@ static void ch_render_plane(ChDisplayState *s, ChGwinPlane *p,
 
     for (int y = y0; y < y1; y++) {
         uint32_t sy = p->src_y +
-            (uint32_t)(y - y0) * p->src_h / p->dst_h;
+            (uint32_t)(y - p->dst_y) * p->src_h / p->dst_h;
         hwaddr rowaddr = p->addr + (uint64_t)sy * p->pitch +
                          (uint64_t)p->src_x * bytespp;
         uint32_t *out = fb + (size_t)y * surface_w;
@@ -386,7 +412,7 @@ static void ch_render_plane(ChDisplayState *s, ChGwinPlane *p,
             continue;
         }
         for (int x = x0; x < x1; x++) {
-            uint32_t sx = (uint32_t)(x - x0) * p->src_w / p->dst_w;
+            uint32_t sx = (uint32_t)(x - p->dst_x) * p->src_w / p->dst_w;
             uint64_t off = (uint64_t)sx * bytespp;
             uint32_t raw = 0;
             uint8_t r, g, b, a;
@@ -459,12 +485,12 @@ static void ch_display_update(void *opaque)
             qemu_log_mask(LOG_UNIMP,
                           "ch-display: gop%u gwin%u ctrl=0x%x fmt=%u"
                           " addr=0x%llx pitch=%u src=%u,%u %ux%u"
-                          " dst=%u,%u %ux%u alpha=%u blend=%u\n",
+                          " dst=%u,%u %ux%u alpha=%u hscale=0x%x vscale=0x%x blend=%u\n",
                           p->gop, p->gwin, p->ctrl, p->fmt,
                           (unsigned long long)p->addr, p->pitch,
                           p->src_x, p->src_y, p->src_w, p->src_h,
                           p->dst_x, p->dst_y, p->dst_w, p->dst_h,
-                          p->alpha, p->blend);
+                          p->alpha, p->hratio, p->vratio, p->blend);
         }
         if (!n) {
             qemu_log_mask(LOG_UNIMP, "ch-display: no enabled gwins\n");

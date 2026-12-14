@@ -1359,3 +1359,31 @@ This validates the complete native IR chain: virtual button ->
 `/tmp/ch-ir-inject` -> emulated NEC/rawdecode FIFO -> IR interrupt ->
 stock `ir_mirc` driver -> dynamic Changhong keymap -> `irserv`/tvos ->
 Linux evdev.
+
+## 2026-12-14 — GOP stretch scaling fixes the stock settings menu geometry
+
+The display compositor now honours the MStar GOP prescaler semantics. On
+M7322, `STRCH_HSZ` and `STRCH_VSZ` describe the source-side stretch window,
+while `HSTRCH`/`VSTRCH` contain fixed-point ratios in units of `0x1000`
+programmed as approximately `source * 0x1000 / destination`. The previous
+compositor treated the prescaler window as the final output rectangle, so a
+1280x720 DirectFB plane appeared as a small, incorrectly cropped 720p region
+instead of the UHD panel image.
+
+Observed stock runtime values now decode as expected:
+
+```text
+GOP 1280x720 source, ratio 0x555/0x555 -> about 3840x2160 output
+GOP 1920x1080 source, ratio 0x800/0x800 -> exactly 3840x2160 output
+```
+
+The crop mapping was also corrected for non-zero destination origins: source
+coordinates are computed relative to the programmed destination origin rather
+than the clipped surface origin. In addition, GOP numbers in the compositor
+diagnostics now reflect the actual hardware engine rather than the internal
+render-order array index.
+
+Visual validation in a stock boot shows the UHD warning/notification text and
+the settings menu correctly scaled and positioned. The remaining menu defects
+are localized in icon/glyph composition and are being investigated in the GE
+2D pipeline (alpha/blending/color-key), not in basic GOP scanout geometry.
