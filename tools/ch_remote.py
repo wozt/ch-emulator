@@ -11,12 +11,16 @@ Usage: ch_remote.py [--always-on-top] [--bluetooth]
 In --bluetooth mode the same buttons write HID usages to the emulated
 MTKRC Bluetooth remote injection file instead of using the IR decoder.
 """
+import json
 import os
+from pathlib import Path
 import sys
 
 import gi
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, Gdk
+from gi.repository import Gtk, Gdk, GLib
+
+from video_inputs import capture_devices, publish
 
 INJECT_PATH = '/tmp/ch-ir-inject'
 BT_INJECT_PATH = '/tmp/ch-bt-hid-inject'
@@ -89,11 +93,8 @@ BT_KEYS = {
 
 
 def inject(key, bluetooth=False):
-    if bluetooth:
-        token = BT_KEYS.get(key)
-        if token is None:
-            print('no Bluetooth HID mapping for %s yet' % key)
-            return
+    if bluetooth and key in BT_KEYS:
+        token = BT_KEYS[key]
         path = BT_INJECT_PATH
         text = token
     else:
@@ -104,6 +105,23 @@ def inject(key, bluetooth=False):
             f.write(text)
     except OSError as exc:
         print('inject failed: %s' % exc)
+
+
+VI_INJECT_PATH = '/tmp/ch-vi-inject'
+
+# HDMI/AV stream injection controls (emulator M2 feature). These do not send
+# keys: they write plug/unplug events to the emulator's video-input injection
+# file, making the firmware believe a source is connected on that input.
+VI_INPUTS = [('hdmi1', 'HDMI1'), ('hdmi2', 'HDMI2'), ('hdmi3', 'HDMI3'),
+             ('av', 'AV')]
+
+
+def vi_inject(dev, plug):
+    try:
+        with open(VI_INJECT_PATH, 'a') as f:
+            f.write('%s %s\n' % (dev, 'plug' if plug else 'unplug'))
+    except OSError as exc:
+        print('vi-inject failed: %s' % exc)
 
 
 class Remote(Gtk.Window):
@@ -134,8 +152,110 @@ class Remote(Gtk.Window):
                 grid.attach(b, col, rowi, width, 1)
                 col += width
 
+        # Input-injection row: toggle buttons simulating a plugged source on
+        # each HDMI/AV input. The label shows the current plug state.
+        sep = Gtk.Separator()
+        grid.attach(sep, 0, len(ROWS), 22, 1)
+        inj_label = Gtk.Label(label='Input injection (emulator)')
+        grid.attach(inj_label, 0, len(ROWS) + 1, 22, 1)
+        self.vi_state = {}
+        self.routes = {}
+        self.directory = Path(os.environ['CH_INPUT_DIR']) if os.getenv('CH_INPUT_DIR') else None
+        col = 0
+        for dev, label in VI_INPUTS:
+            plugged = bool(os.getenv('CH_%s_SOURCE' % dev.upper()))
+            self.vi_state[dev] = plugged
+            b = Gtk.Button(label='%s: %s' % (label, 'IN' if plugged else 'out'))
+            b.connect('clicked', self.on_vi_toggle, dev, label)
+            grid.attach(b, col, len(ROWS) + 2, 4, 1)
+            if self.directory:
+                box = Gtk.Box(spacing=3)
+                for text, action in [('File...', self.choose_file),
+                                     ('Capture...', self.choose_capture)]:
+                    button = Gtk.Button(label=text)
+                    button.connect('clicked', action, dev)
+                    box.pack_start(button, True, True, 0)
+                for text, source in [('Test', 'test'), ('Clear', '')]:
+                    button = Gtk.Button(label=text)
+                    button.connect('clicked', self.assign, dev, source)
+                    box.pack_start(button, False, False, 0)
+                grid.attach(box, col, len(ROWS) + 3, 4, 1)
+                status = Gtk.Label(label='No source')
+                status.set_max_width_chars(28)
+                status.set_ellipsize(2)
+                grid.attach(status, col, len(ROWS) + 4, 4, 1)
+                self.routes[dev] = (b, label, status)
+            col += 4
+        if self.directory:
+            self.last_status = {}
+            GLib.timeout_add(250, self.sync_routes)
+
+        hid = Gtk.CheckButton(label='Bluetooth HID')
+        hid.set_active(bluetooth)
+        hid.set_tooltip_text('Use MTKRC for supported buttons; others use IR.')
+        hid.connect('toggled', self.on_transport)
+        grid.attach(hid, col, len(ROWS) + 2, 4, 1)
+        pattern = Gtk.Button(label='IR pattern')
+        pattern.set_tooltip_text('Toggle dfb2i through the irserv Netflix binding')
+        pattern.connect('clicked', lambda _b: inject('netflix'))
+        grid.attach(pattern, col + 4, len(ROWS) + 2, 2, 1)
+
         self.connect('destroy', Gtk.main_quit)
         self.show_all()
+
+    def assign(self, button, dev, source):
+        publish(self.directory / (dev.upper() + '.request'), source)
+        self.routes[dev][2].set_text('Starting...' if source else 'Disconnecting...')
+        self.last_status.pop(dev, None)
+
+    def choose_file(self, button, dev):
+        dialog = Gtk.FileChooserNative.new('Video for ' + dev.upper(), self,
+                                          Gtk.FileChooserAction.OPEN, 'Play', 'Cancel')
+        if dialog.run() == Gtk.ResponseType.ACCEPT:
+            self.assign(button, dev, dialog.get_filename())
+        dialog.destroy()
+
+    def choose_capture(self, button, dev):
+        menu = Gtk.Menu()
+        for path, name in capture_devices():
+            item = Gtk.MenuItem(label=f'{name} ({path})')
+            item.connect('activate', self.assign, dev, path)
+            menu.append(item)
+        if not menu.get_children():
+            item = Gtk.MenuItem(label='No video capture device available')
+            item.set_sensitive(False)
+            menu.append(item)
+        menu.show_all()
+        self.capture_menu = menu
+        menu.popup_at_widget(button, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+
+    def sync_routes(self):
+        for dev, (button, label, status) in self.routes.items():
+            path = self.directory / (dev.upper() + '.status')
+            try:
+                version = path.stat().st_mtime_ns
+                if self.last_status.get(dev) == version:
+                    continue
+                source, message = json.loads(path.read_text())
+            except FileNotFoundError:
+                continue
+            self.last_status[dev] = version
+            name = 'Test pattern' if source == 'test' else Path(source).name
+            status.set_text(message.strip()[:80] or name or 'No source')
+            status.set_tooltip_text(message or source or None)
+            if message != 'Starting...' and self.vi_state[dev] != bool(source):
+                self.on_vi_toggle(button, dev, label)
+        return True
+
+    def on_transport(self, button):
+        self.bluetooth = button.get_active()
+        self.set_title('CHiQ Bluetooth Remote' if self.bluetooth else 'CHiQ Remote')
+
+    def on_vi_toggle(self, button, dev, label):
+        self.vi_state[dev] = not self.vi_state[dev]
+        plugged = self.vi_state[dev]
+        button.set_label('%s: %s' % (label, 'IN' if plugged else 'out'))
+        vi_inject(dev, plugged)
 
 
 if __name__ == '__main__':

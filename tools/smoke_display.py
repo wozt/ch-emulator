@@ -45,7 +45,7 @@ def hmp(sock_path, command):
         time.sleep(0.2)
 
 
-def run(qemu=ROOT / 'build/qemu/qemu-system-aarch64', timeout=8):
+def run(qemu=ROOT / 'build/qemu/qemu-system-aarch64', timeout=8, hdmi3=False):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         program = tmp / 'display-test.bin'
@@ -53,15 +53,24 @@ def run(qemu=ROOT / 'build/qemu/qemu-system-aarch64', timeout=8):
         screen = tmp / 'screen.ppm'
         monitor = tmp / 'monitor.sock'
         elf = tmp / 'display-test.elf'
+        env = os.environ.copy()
         subprocess.run([
             'arm-linux-gnueabihf-gcc', '-nostdlib', '-ffreestanding',
+            *(['-DHDMI3_TEST'] if hdmi3 else []),
             '-Ttext=0x23500000', str(ROOT / 'tests/display_test.S'), '-o', str(elf),
         ], check=True)
         subprocess.run([
             'arm-linux-gnueabihf-objcopy', '-O', 'binary', '-j', '.text',
             str(elf), str(program),
         ], check=True)
-        framebuffer.write_bytes(pattern())
+        if hdmi3:
+            # Opaque red, half-transparent green and transparent over blue.
+            framebuffer.write_bytes(bytes.fromhex('0000ffff 00ff0080 00000000'))
+            frame = tmp / 'frame.bgra'
+            frame.write_bytes(bytes.fromhex('ff0000ff') * (1920 * 1080))
+            env.update(CH_NATIVE_UI='1', CH_HDMI3_FRAME=str(frame))
+        else:
+            framebuffer.write_bytes(pattern())
         cmd = [
             str(qemu), '-M', 'ch-emulator-m7322', '-accel', 'tcg', '-m', '1024M',
             '-smp', '1', '-display', 'none', '-monitor',
@@ -70,7 +79,8 @@ def run(qemu=ROOT / 'build/qemu/qemu-system-aarch64', timeout=8):
             '-device', f'loader,file={program},addr=0x23500000,cpu-num=0,force-raw=on',
             '-device', f'loader,file={framebuffer},addr=0x23000000,force-raw=on',
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE)
         try:
             time.sleep(1)
             hmp(monitor, f'screendump {screen}')
@@ -78,12 +88,16 @@ def run(qemu=ROOT / 'build/qemu/qemu-system-aarch64', timeout=8):
             while not screen.exists() and time.time() < deadline:
                 time.sleep(0.1)
             width, height, pixels = read_ppm(screen)
-            if (width, height) != (WIDTH, HEIGHT):
+            expected_size = (1920, 1080) if hdmi3 else (WIDTH, HEIGHT)
+            if (width, height) != expected_size:
                 raise AssertionError(f'unexpected console size {width}x{height}')
             def pixel(x, y):
                 off = (y * width + x) * 3
                 return tuple(pixels[off:off + 3])
             samples = {
+                (0, 0): (255, 0, 0), (1, 0): (0, 128, 127),
+                (2, 0): (0, 0, 255), (1919, 1079): (0, 0, 255),
+            } if hdmi3 else {
                 (0, 0): COLORS[0], (79, 100): COLORS[0],
                 (80, 100): COLORS[1], (319, 240): COLORS[3],
                 (320, 240): COLORS[4], (639, 479): COLORS[7],
@@ -95,14 +109,15 @@ def run(qemu=ROOT / 'build/qemu/qemu-system-aarch64', timeout=8):
         finally:
             proc.kill()
             proc.wait()
-    print('CH-EMU DISPLAY COLORBAR OK')
+    print('CH-EMU HDMI3 OVERLAY OK' if hdmi3 else 'CH-EMU DISPLAY COLORBAR OK')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--qemu', type=Path, default=ROOT / 'build/qemu/qemu-system-aarch64')
+    parser.add_argument('--hdmi3', action='store_true')
     args = parser.parse_args()
-    run(args.qemu)
+    run(args.qemu, hdmi3=args.hdmi3)
 
 
 if __name__ == '__main__':

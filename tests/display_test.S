@@ -2,6 +2,29 @@
 .arm
 .global _start
 _start:
+#ifdef HDMI3_TEST
+    ldr r4, =0x1f240400
+    mov r5, #1920/2
+    strh r5, [r4, #0xc0]
+    movw r5, #1080
+    strh r5, [r4, #0xc4]
+    mov r5, #0x800
+    strh r5, [r4, #0xd4]
+    strh r5, [r4, #0xd8]
+    ldr r4, =0x1f240600
+    mov r5, #0x300
+    strh r5, [r4, #0x08]
+    mov r5, #1920
+    strh r5, [r4, #0x14]
+    strh r5, [r4, #0x24]
+    movw r5, #1080
+    strh r5, [r4, #0x20]
+    movw r5, #0x4051
+    strh r5, [r4]
+    ldr r4, =0x1f279080
+1:  ldrh r5, [r4]            @ PCMonitor horizontal period poll
+    b 1b
+#else
     ldr r4, =0x1f240400      @ GOP0 control bank
     mov r5, #0
     strh r5, [r4, #0x7c]     @ MIU0
@@ -33,3 +56,4 @@ _start:
     mov r5, #0x51            @ enable + ARGB8888 format field
     strh r5, [r4, #0x00]
 1:  b 1b
+#endif

@@ -1,4 +1,5 @@
 #include "ch_emulator.h"
+#include "audio/audio.h"
 #include "target/arm/internals.h"
 #include "sysemu/tcg.h"
 #include "net/net.h"
@@ -2260,6 +2261,7 @@ type_init(ch_mt7668_register_types)
 static qemu_irq ch_fcie_irq;
 static qemu_irq ch_sdio_irq;
 static qemu_irq ch_gop_irq;
+static qemu_irq ch_scaler_irq;
 static qemu_irq ch_ir_irq;
 
 /* IR receiver model (PM register block at RIU byte offsets 0x7b00-0x7bff,
@@ -2869,9 +2871,378 @@ static void ch_ir_poll_inject(uint8_t *regs)
     unlink(CH_IR_INJECT_PATH);
 }
 
+/* HDMI/CVBS input injection model (M2 groundwork). /tmp/ch-vi-inject takes
+ * lines of the form "hdmi1 plug" / "hdmi1 unplug" (also hdmi2/hdmi3) or
+ * "av plug" / "av unplug". Plugging asserts the per-port TMDS clock-valid
+ * bit in the detection status register at aperture byte 0x1c10, decoded
+ * from utpa2k _Hal_tmds_GetClockValidFlag: bit1=DVI0=hdmi jack1,
+ * bit2=DVI1=jack2, bit3=DVI2 (unpopulated), bit4=DVI3=jack3. The state is
+ * latched once per transition and cleared by the firmware via 0x1c08.
+ * AV uses the separate PAL AFEC status and FSS timing model below. */
+#define CH_VI_INJECT_PATH   "/tmp/ch-vi-inject"
+#define CH_VI_CLKVALID_OFF  0x1c10
+
+static uint8_t ch_hdmi_clkvalid_mask;   /* transition latch bits (0x1c10) */
+static uint8_t ch_hdmi_arm_mask;        /* 0x1c0c bits: set = unstable-detect */
+static uint8_t ch_hdmi_plugged_mask;    /* per-port plug state */
+static bool ch_av_plugged;
+static struct {
+    const char *env;
+    unsigned bank;
+    uint8_t bit;
+    const char *frame;
+    int pcm_fd;
+    bool initial;
+} ch_inputs[] = {
+    { "CH_AV_FRAME",    0xc0, 0 },
+    { "CH_HDMI1_FRAME", 0xc1, 1u << 1 },
+    { "CH_HDMI2_FRAME", 0xc4, 1u << 2 },
+    { "CH_HDMI3_FRAME", 0xc8, 1u << 4 },
+};
+static unsigned ch_scan_input;
+static int64_t ch_scan_until;
+
+static bool ch_connected(unsigned i)
+{
+    return i ? (ch_hdmi_plugged_mask & ch_inputs[i].bit) != 0 : ch_av_plugged;
+}
+
+const char *ch_video_frame(void)
+{
+    if (ch_connected(ch_scan_input) &&
+        qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) < ch_scan_until) {
+        return ch_inputs[ch_scan_input].frame;
+    }
+    return NULL;
+}
+
+/* Audio accompanying host video, not the guest's MAD/DSP playback DMA.
+ * Drain inactive inputs too: a blocked audio pipe stalls FFmpeg video. */
+static QEMUSoundCard ch_input_card;
+static SWVoiceOut *ch_input_voice;
+
+static void ch_input_audio(void *opaque, int available)
+{
+    uint8_t samples[8192];
+    const char *active = ch_video_frame();
+
+    for (unsigned i = 0; i < ARRAY_SIZE(ch_inputs); i++) {
+        int fd = ch_inputs[i].pcm_fd;
+        if (fd < 0) {
+            continue;
+        }
+        int left = available & ~3;
+        while (left > 0) {
+            ssize_t n = read(fd, samples, MIN((size_t)left, sizeof(samples)));
+            if (n <= 0) {
+                break;
+            }
+            if (active && i == ch_scan_input) {
+                AUD_write(ch_input_voice, samples, n);
+            }
+            left -= n;
+        }
+    }
+}
+
+static void ch_input_init(void)
+{
+    bool audio = false;
+    for (unsigned i = 0; i < ARRAY_SIZE(ch_inputs); i++) {
+        const char *frame = g_getenv(ch_inputs[i].env);
+        ch_inputs[i].frame = frame;
+        ch_inputs[i].initial = frame != NULL;
+        if (g_getenv("CH_INPUT_DIR")) {
+            static const char *sources[] = { "CH_AV_SOURCE", "CH_HDMI1_SOURCE",
+                                             "CH_HDMI2_SOURCE", "CH_HDMI3_SOURCE" };
+            const char *source = g_getenv(sources[i]);
+            ch_inputs[i].initial = source && *source;
+        }
+        ch_inputs[i].pcm_fd = -1;
+        if (frame && g_getenv("CH_INPUT_AUDIO")) {
+            g_autofree char *fifo = g_strconcat(frame, ".pcm", NULL);
+            struct stat st;
+            if (!lstat(fifo, &st) && S_ISFIFO(st.st_mode)) {
+                ch_inputs[i].pcm_fd = open(fifo, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                if (ch_inputs[i].pcm_fd < 0) {
+                    error_report("Cannot open input audio FIFO: %s", strerror(errno));
+                    exit(EXIT_FAILURE);
+                }
+                audio = true;
+            }
+        }
+    }
+    if (audio) {
+        audsettings settings = { 48000, 2, AUDIO_FORMAT_S16, 0 };
+        ch_input_card.state = audio_state_by_name("chvideo", &error_fatal);
+        AUD_register_card("CHiQ video input", &ch_input_card, &error_fatal);
+        ch_input_voice = AUD_open_out(&ch_input_card, NULL, "Video input",
+                                      NULL, ch_input_audio, &settings);
+        if (!ch_input_voice) {
+            error_report("Cannot initialize video input audio");
+            exit(EXIT_FAILURE);
+        }
+        AUD_set_active_out(ch_input_voice, 1);
+    }
+}
+
+#define CH_VI_RAW_MAX 128
+static struct {
+    uint32_t off;
+    uint16_t val;
+} ch_vi_raw[CH_VI_RAW_MAX];
+static unsigned ch_vi_raw_count;
+
+/* Measurement-result overrides: registers the firmware both writes
+ * (measurement window rearm) and reads (measurement result). Writes go to
+ * the backing store but reads return the override, emulating the hardware
+ * replacing the window value with the measured count. Populated by the
+ * "msr <hexoffset> <value>" inject directive. */
+#define CH_VI_MSR_MAX 512
+static struct {
+    uint32_t off;
+    uint16_t val;
+} ch_vi_msr[CH_VI_MSR_MAX];
+static unsigned ch_vi_msr_count;
+
+static uint16_t ch_sc_irq_status = 0x3;
+
+static int ch_vi_msr_override(hwaddr offset, uint16_t *val)
+{
+    unsigned i;
+    if (offset >= 0x260278 && offset < 0x26027a) {
+        *val = (ch_sc_irq_status >> (8 * (offset - 0x260278))) & 0xff;
+        return 1;
+    }
+    for (i = 0; i < ch_vi_msr_count; i++) {
+        if (offset >= ch_vi_msr[i].off && offset < ch_vi_msr[i].off + 2) {
+            unsigned b = offset - ch_vi_msr[i].off;
+            static unsigned msr_log_cnt[CH_VI_MSR_MAX];
+            *val = (ch_vi_msr[i].val >> (8 * b)) & 0xff;
+            if (b == 0 && (msr_log_cnt[i]++ & 0x3f) == 0) {
+                qemu_log_mask(LOG_UNIMP,
+                              "ch-vi-msr: read 0x%x -> 0x%x\n",
+                              ch_vi_msr[i].off, ch_vi_msr[i].val);
+            }
+            return 1;
+        }
+    }
+    /* HAL_AVD_AFEC_GetStatus, GetHWHsync and split line counters. */
+    if (ch_av_plugged && offset >= 0x206a00 && offset < 0x206c00) {
+        switch (offset) {
+        case 0x206a01:
+            if (ch_riu_regs[0x206a08] != 0x21) {
+                return 0;
+            }
+            *val = ch_riu_regs[offset] | 8;
+            break;
+        case 0x206b89: *val = 625 & 0xff; break;
+        case 0x206b8c: *val = 625 >> 8; break;
+        case 0x206b8d: *val = 1135 & 0xff; break;
+        case 0x206b90: *val = 1135 >> 8; break;
+        case 0x206b98: *val = 0x03; break;
+        case 0x206b99: *val = 0xf6; break; /* PAL, interlaced, locked */
+        default: return 0;
+        }
+        return 1;
+    }
+    /* MHal_XC_GetFSSMuxPort -> MHal_XC_FSS_BankTransfer. HDMI uses
+     * two pixels per unit; line periods are in 12 MHz ticks. */
+    if (offset >= 0x278000 && offset < 0x279200) {
+        unsigned bank = (offset - 0x260000) >> 9;
+        for (i = 0; i < ARRAY_SIZE(ch_inputs); i++) {
+            if (ch_inputs[i].bank == bank) {
+                break;
+            }
+        }
+        if (i == ARRAY_SIZE(ch_inputs) || (!i && !ch_av_plugged)) {
+            return 0;
+        }
+        uint16_t word;
+        switch (offset & 0x1fe) {
+        case 0x48: word = i ? 41 : 23; break;
+        case 0x4c: word = i ? 96 : 132; break;
+        case 0x50: word = i ? 41 + 1080 - 1 : 23 + 288 - 1; break;
+        case 0x54: word = i ? 96 + 960 - 1 : 132 + 720 - 1; break;
+        case 0x78: word = i ? 0x0300 : 0x0800; break;
+        case 0x7c: word = i ? 1125 : 625; break;
+        case 0x80:
+            ch_scan_input = i;
+            ch_scan_until = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000;
+            word = i ? 178 : 768;
+            break;
+        default: return 0;
+        }
+        *val = ch_connected(i) ? (word >> (8 * (offset & 1))) & 0xff : 0;
+        return 1;
+    }
+    return 0;
+}
+
+static void ch_vi_poll_inject(uint8_t *regs)
+{
+    FILE *f = fopen(CH_VI_INJECT_PATH, "r");
+    char line[64];
+
+    if (f) {
+        while (fgets(line, sizeof(line), f)) {
+            char dev[16], act[16];
+            unsigned portbit = 0;
+
+            if (sscanf(line, "%15s %15s", dev, act) != 2) {
+                continue;
+            }
+            if (!strcmp(dev, "raw")) {
+                /* "raw <hexoffset> <value>": poke a 16-bit value into the
+                 * RIU backing store, reasserted every tick. Iteration
+                 * interface for measurement registers whose semantics are
+                 * not yet decoded. */
+                unsigned off, val, i;
+                if (sscanf(act, "%x", &off) == 1) {
+                    char extra[32];
+                    if (sscanf(line, "%*s %*s %x %31s", &val, extra) >= 1 &&
+                        off + 1 < CH_RIU_TEST_SIZE) {
+                        for (i = 0; i < ch_vi_raw_count; i++) {
+                            if (ch_vi_raw[i].off == off) {
+                                ch_vi_raw[i].val = val;
+                                break;
+                            }
+                        }
+                        if (i == ch_vi_raw_count &&
+                            ch_vi_raw_count < CH_VI_RAW_MAX) {
+                            ch_vi_raw[ch_vi_raw_count].off = off;
+                            ch_vi_raw[ch_vi_raw_count].val = val;
+                            ch_vi_raw_count++;
+                        }
+                        qemu_log_mask(LOG_UNIMP,
+                                      "ch-vi-inject: raw 0x%x = 0x%x\n",
+                                      off, val);
+                    }
+                }
+                continue;
+            }
+            if (!strcmp(dev, "msr")) {
+                unsigned off, val, i;
+                if (sscanf(act, "%x", &off) == 1) {
+                    char extra[32];
+                    if (sscanf(line, "%*s %*s %x %31s", &val, extra) >= 1 &&
+                        off + 1 < CH_RIU_TEST_SIZE) {
+                        for (i = 0; i < ch_vi_msr_count; i++) {
+                            if (ch_vi_msr[i].off == off) {
+                                ch_vi_msr[i].val = val;
+                                break;
+                            }
+                        }
+                        if (i == ch_vi_msr_count &&
+                            ch_vi_msr_count < CH_VI_MSR_MAX) {
+                            ch_vi_msr[ch_vi_msr_count].off = off;
+                            ch_vi_msr[ch_vi_msr_count].val = val;
+                            ch_vi_msr_count++;
+                        }
+                        qemu_log_mask(LOG_UNIMP,
+                                      "ch-vi-inject: msr 0x%x = 0x%x\n",
+                                      off, val);
+                    }
+                }
+                continue;
+            }
+            if (!strcmp(dev, "hdmi1")) {
+                portbit = 1u << 1;      /* DVI0 */
+            } else if (!strcmp(dev, "hdmi2")) {
+                portbit = 1u << 2;      /* DVI1 */
+            } else if (!strcmp(dev, "hdmi3")) {
+                portbit = 1u << 4;      /* DVI3 */
+            } else if (!strcmp(dev, "av") || !strcmp(dev, "cvbs")) {
+                if (!strcmp(act, "plug") || !strcmp(act, "unplug")) {
+                    ch_av_plugged = !strcmp(act, "plug");
+                    qemu_log_mask(LOG_UNIMP, "ch-vi-inject: av %s\n", act);
+                }
+                continue;
+            } else {
+                qemu_log_mask(LOG_UNIMP,
+                              "ch-vi-inject: unknown device '%s'\n", dev);
+                continue;
+            }
+            if (!strcmp(act, "plug")) {
+                if (!(ch_hdmi_plugged_mask & portbit)) {
+                    ch_hdmi_clkvalid_mask |= portbit;   /* clock appeared: edge */
+                }
+                ch_hdmi_plugged_mask |= portbit;
+            } else if (!strcmp(act, "unplug")) {
+                if (ch_hdmi_plugged_mask & portbit) {
+                    ch_hdmi_clkvalid_mask |= portbit;   /* clock vanished: edge */
+                }
+                ch_hdmi_plugged_mask &= ~portbit;
+            } else {
+                continue;
+            }
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-vi-inject: %s %s, clkvalid mask=0x%02x\n",
+                          dev, act, ch_hdmi_clkvalid_mask);
+        }
+        fclose(f);
+        unlink(CH_VI_INJECT_PATH);
+    }
+    /* Clock-transition latch (0x1c10): real hardware sets the per-port bit
+     * once when the TMDS clock changes state, and the firmware clears it by
+     * writing the bit to the clear register 0x1c08 (handled in the write
+     * hook). It must NOT be re-asserted — a permanently-set latch makes the
+     * hdmi power-control state machine toggle power down/up forever. */
+    /* ResetClockDetect runs on power-up; it is not another cable edge. */
+    regs[CH_VI_CLKVALID_OFF] = ch_hdmi_clkvalid_mask;
+    regs[CH_VI_CLKVALID_OFF + 1] = 0;
+
+    /* Per-port receiver status, decoded from utpa2k (aperture byte offsets):
+     * - _Hal_tmds_GetDEStableFlag: 16-bit at 0x2e20c4 + port*0x600, bit6 set
+     *   means DE stable; ports in DVI0..DVI3 order.
+     * - _Hal_tmds_GetClockRatePort: 16-bit count at 0x2e04f0 + port*0x400,
+     *   firmware computes (count*3)>>5 ~ pixel clock MHz; count
+     *   1584 yields 148.5 MHz = 1080p60. */
+    static const struct {
+        uint8_t clkvalid_bit;
+        uint32_t de_stable_off;
+        uint32_t clk_rate_off;
+    } ports[4] = {
+        { 1u << 1, 0x2e20c4, 0x2e04f0 },   /* DVI0 = hdmi1 */
+        { 1u << 2, 0x2e26c4, 0x2e08f0 },   /* DVI1 = hdmi2 */
+        { 1u << 3, 0x2e2cc4, 0x2e0cf0 },   /* DVI2 (unpopulated) */
+        { 1u << 4, 0x2e32c4, 0x2e10f0 },   /* DVI3 = hdmi3 */
+    };
+    unsigned p;
+
+    for (p = 0; p < 4; p++) {
+        if (!(ch_hdmi_plugged_mask & ports[p].clkvalid_bit)) {
+            regs[ports[p].de_stable_off] = 0;
+            regs[ports[p].de_stable_off + 1] = 0;
+            regs[ports[p].clk_rate_off] = 0;
+            regs[ports[p].clk_rate_off + 1] = 0;
+            continue;
+        }
+        regs[ports[p].de_stable_off] = 0x40;
+        regs[ports[p].de_stable_off + 1] = 0;
+        regs[ports[p].clk_rate_off] = 1584 & 0xff;
+        regs[ports[p].clk_rate_off + 1] = 1584 >> 8;
+    }
+    for (p = 0; p < ch_vi_raw_count; p++) {
+        regs[ch_vi_raw[p].off] = ch_vi_raw[p].val & 0xff;
+        regs[ch_vi_raw[p].off + 1] = ch_vi_raw[p].val >> 8;
+    }
+}
+
 static void ch_m7322_kick_cb(void *opaque)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+    ch_vi_poll_inject(ch_riu_regs);
+    /* Continuous scaler irq heartbeat: on real hardware irq 42 fires at
+     * ~250 Hz steady (vsync/display pipeline + measurement events). The
+     * hdmi detection state machine uses it as a progress heartbeat — a
+     * trigger-burst-only pattern stalls the stability counters. */
+    ch_sc_irq_status = 0x3;
+    if (ch_scaler_irq) {
+        qemu_set_irq(ch_scaler_irq, 0);
+        qemu_set_irq(ch_scaler_irq, 1);
+        qemu_set_irq(ch_scaler_irq, 0);
+    }
     ch_m7322_kick_parked();
     ch_m7322_bridge_release();
     ch_auth_patch_poll();
@@ -3780,7 +4151,110 @@ static void ch_emac_write_adjust(uint8_t *regs, hwaddr offset,
 static void ch_m7322_riu_write(void *opaque, hwaddr offset, uint64_t value,
                               unsigned size)
 {
+    /* Scaler irq ack: the irq handler writes 0 to 0x2601fc after reading
+     * the status at 0x260278 — model write-to-clear of the irq bits. */
+    if (offset >= 0x2601fc && offset < 0x260200) {
+        ch_sc_irq_status = 0;
+    }
+    /* HDMI RX measurement irq handshake: the firmware pulses trigger bits
+     * 2/3 of the per-port measurement control register to start a sync
+     * measurement; the real hardware sets the measurement-done irq bit
+     * (bit0 of the per-port irq status at control+0xe4) shortly after,
+     * and the firmware acks it by writing bit15 which clears bit0 again.
+     * Model the done bit as set immediately when a trigger pulse arrives
+     * so the measurement loop always completes with the injected result
+     * values. */
+    {
+        static const struct {
+            uint32_t trig;
+            uint32_t irq;
+        } vi_meas[4] = {
+            { 0x2e0cf8, 0x2e0ddc },   /* DVI0 */
+            { 0x2e12f8, 0x2e13dc },   /* DVI1 */
+            { 0x2e18f8, 0x2e19dc },   /* DVI2 */
+            { 0x2e32f8, 0x2e33dc },   /* DVI3 */
+        };
+        uint8_t *regs = opaque;
+        unsigned p;
+        for (p = 0; p < 4; p++) {
+            if (offset == vi_meas[p].trig && (value & 0xc)) {
+                regs[vi_meas[p].irq] |= 1;
+                /* Real hardware raises the scaler interrupt (GIC 42) when a
+                 * measurement completes; the driver irq handler then extracts
+                 * and validates the measurement. Without it the hdmi detect
+                 * loop never progresses past the trigger phase. */
+                if (ch_scaler_irq) {
+                    /* drop-then-raise: produces a fresh edge on every trigger
+                     * while holding the line long enough for the GIC edge
+                     * detector (a same-cycle pulse is invisible). */
+                    qemu_set_irq(ch_scaler_irq, 0);
+                    qemu_set_irq(ch_scaler_irq, 1);
+                }
+                /* Live-stream wobble: real hardware measurement counters
+                 * (packet counts etc) jitter slightly between measurement
+                 * cycles, and the hdmi detect logic treats an unchanging
+                 * count as a dead stream. Toggle bit0 of the small-count
+                 * measurement registers on every trigger. */
+                {
+                    static const uint32_t wob[] = {
+                        0x2e6340, 0x2e6740, 0x2e6d40,
+                        0x2e6590, 0x2e6598,
+                    };
+                    unsigned wi, mi;
+                    for (wi = 0; wi < sizeof(wob) / sizeof(wob[0]); wi++) {
+                        for (mi = 0; mi < ch_vi_msr_count; mi++) {
+                            if (ch_vi_msr[mi].off == wob[wi]) {
+                                ch_vi_msr[mi].val ^= 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if (offset == vi_meas[p].irq && (value & 0x8000)) {
+                regs[vi_meas[p].irq] &= ~1;
+                if (ch_scaler_irq) {
+                    qemu_set_irq(ch_scaler_irq, 0);
+                }
+            }
+        }
+    }
+
     uint8_t *regs = opaque;
+
+    if (offset >= 0x1c00 && offset <= 0x1c20) {
+        qemu_log_mask(LOG_UNIMP, "ch-vi: pm wr 0x%x = 0x%lx\n",
+                      (unsigned)offset, (unsigned long)value);
+    }
+    /* PM clock-status clear register (0x1c08): writing a 1 bit clears the
+     * matching transition-latch bit at 0x1c10 — decoded from utpa2k
+     * _Hal_tmds_GetClockValidFlag. Without this the latch can never be
+     * cleared and the hdmi power-control state machine flaps. */
+    if (offset == 0x1c08 || offset == 0x1c09) {
+        unsigned clr = (unsigned)(value << ((offset - 0x1c08) * 8)) & 0xff;
+        ch_hdmi_clkvalid_mask &= ~(uint8_t)clr;
+        if (clr) {
+            regs[0x1c10] = ch_hdmi_clkvalid_mask;
+        }
+    }
+    if (offset >= 0x2e08c0 && offset <= 0x2e18d0 && (offset & 0xff) >= 0xc0) {
+        qemu_log_mask(LOG_UNIMP, "ch-vi: clkdet wr 0x%x = 0x%lx\n",
+                      (unsigned)offset, (unsigned long)value);
+    }
+    /* Clock-detect arming (0x1c0c): per-port bit set arms unstable-edge
+     * detection, clear arms stable-edge detection — written by monaco
+     * _Hal_tmds_GetClockValidFlag when consuming a latch bit. */
+    if (offset == 0x1c0c || offset == 0x1c0d) {
+        unsigned shift = (offset - 0x1c0c) * 8;
+        unsigned arm = (unsigned)(value >> shift) & 0xff;
+        if (arm != (ch_hdmi_arm_mask & 0xff)) {
+            qemu_log_mask(LOG_UNIMP,
+                          "ch-vi: clock-detect arm 0x%02x -> 0x%02x\n",
+                          ch_hdmi_arm_mask, arm & 0x1e);
+        }
+        ch_hdmi_arm_mask = (uint8_t)(arm & 0x1e);
+    }
+    /* writes to the latch register itself never stick: it is a hardware
+     * status output, owned by the transition model. */
 
     if (offset >= CH_FCIE_EVENT - 0x10 && offset <= CH_FCIE_RST + 4) {
         ch_scan_trace("fcie", offset, value, true);
@@ -4558,6 +5032,32 @@ static uint64_t ch_m7322_riu_read(void *opaque, hwaddr offset, unsigned size)
             value &= ~(0xffULL << (8 * i));
         }
     }
+    /* Measurement-result overrides: the HDMI sync measurement hardware
+     * replaces the firmware-written window value with the measured count,
+     * so reads of these registers return the injected measurement value
+     * regardless of what the firmware wrote. */
+    for (unsigned i = 0; i < size; i++) {
+        uint16_t b;
+        if (ch_vi_msr_override(offset + i, &b)) {
+            value = (value & ~(0xffULL << (8 * i))) | ((uint64_t)b << (8 * i));
+        }
+        /* The clear strobe has no stored state for firmware RMWs. */
+        if (offset + i == 0x1c08 || offset + i == 0x1c09) {
+            value &= ~(0xffULL << (8 * i));
+        }
+        /* GetClockStableFlag returns 1 for a stable clock (bit 14 clear).
+         * Live status takes precedence over writes and injected snapshots. */
+        if (offset + i >= 0x1cfd && offset + i <= 0x1d21) {
+            static const uint16_t status[] = { 0x1cfc, 0x1d08, 0x1d14, 0x1d20 };
+            for (unsigned p = 0; p < ARRAY_SIZE(status); p++) {
+                if (offset + i == status[p] + 1u) {
+                    uint64_t mask = 0x40ULL << (8 * i);
+                    value = (ch_hdmi_plugged_mask & (1u << (p + 1)))
+                            ? value & ~mask : value | mask;
+                }
+            }
+        }
+    }
     return value;
 }
 
@@ -4571,6 +5071,15 @@ const MemoryRegionOps ch_m7322_riu_ops = {
 void ch_m7322_reset(void *opaque)
 {
     uint8_t *regs = opaque;
+    ch_scan_until = 0;
+    ch_av_plugged = ch_inputs[0].initial;
+    ch_hdmi_plugged_mask = 0;
+    for (unsigned i = 1; i < ARRAY_SIZE(ch_inputs); i++) {
+        if (ch_inputs[i].initial) {
+            ch_hdmi_plugged_mask |= ch_inputs[i].bit;
+        }
+    }
+    ch_hdmi_clkvalid_mask = ch_hdmi_plugged_mask;
     if (ch_fcie_irq) {
         qemu_set_irq(ch_fcie_irq, 0);
     }
@@ -4861,6 +5370,7 @@ static void ch_m7322_start(MachineState *ms)
     sysbus_mmio_map(bus, 1, 0x16002000ULL);
     ch_fcie_irq = qdev_get_gpio_in(gic, CH_FCIE_GIC_INPUT);
     ch_gop_irq = qdev_get_gpio_in(gic, 52 - GIC_INTERNAL);
+    ch_scaler_irq = qdev_get_gpio_in(gic, 42 - GIC_INTERNAL);
     ch_ir_irq = qdev_get_gpio_in(gic, 130 - GIC_INTERNAL);
     ch_sdio_irq = qdev_get_gpio_in(gic, CH_SDIO_GIC_INPUT);
     ch_emac.irq = qdev_get_gpio_in(gic, 41 - GIC_INTERNAL);
@@ -4959,6 +5469,8 @@ static void ch_m7322_start(MachineState *ms)
     ch_mstar_devices(ms, 3, qdev_get_gpio_in(gic, 32 - GIC_INTERNAL));
     ch_xiu_init(ms);
     ch_timer_init(ms);
+    ch_input_init();
+    ch_gpuhost_init();
     ch_display_init(ms);
     ch_mali_init(ms, qdev_get_gpio_in(gic, 85 - GIC_INTERNAL));
     if (getenv("CH_BSS_WATCH")) {

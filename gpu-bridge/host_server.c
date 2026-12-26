@@ -21,7 +21,27 @@ extern void glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat,
 #include "protocol.h"
 #include "generated_ops.h"
 
+/* Public entry point, used by the standalone binary and the QEMU glue. */
+int ch_gpu_host_start(uint16_t port);
+
 #define MAX_OBJECTS 4096
+#define MAX_SHADER_IDS 65536
+
+static int host_verbose = -1;
+static int host_stats_enabled = -1;
+
+static int chgp_host_verbose(void)
+{
+    if (host_verbose < 0) host_verbose = getenv("CHGP_HOST_VERBOSE") ? 1 : 0;
+    return host_verbose;
+}
+
+static int chgp_host_stats(void)
+{
+    if (host_stats_enabled < 0)
+        host_stats_enabled = getenv("CHGP_HOST_STATS") ? 1 : 0;
+    return host_stats_enabled;
+}
 
 static EGLDisplay host_display = EGL_NO_DISPLAY;
 static EGLConfig configs[MAX_OBJECTS];
@@ -29,6 +49,7 @@ static EGLContext contexts[MAX_OBJECTS];
 static EGLSurface surfaces[MAX_OBJECTS];
 static EGLSync syncs[MAX_OBJECTS];
 static EGLImage images[MAX_OBJECTS];
+static GLenum shader_types[MAX_SHADER_IDS];
 static uint32_t next_object = 1;
 static pthread_mutex_t gl_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -36,7 +57,7 @@ static int write_all(int fd, const void *buf, size_t len)
 {
     const uint8_t *p = buf;
     while (len) {
-        ssize_t n = send(fd, p, len, 0);
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -103,6 +124,39 @@ static int ensure_display(void)
     return 1;
 }
 
+typedef void (EGLAPIENTRYP chgp_pfnGenVertexArrays)(GLsizei n, GLuint *arrays);
+typedef void (EGLAPIENTRYP chgp_pfnDeleteVertexArrays)(GLsizei n, const GLuint *arrays);
+typedef void (EGLAPIENTRYP chgp_pfnBindVertexArray)(GLuint array);
+typedef GLboolean (EGLAPIENTRYP chgp_pfnIsVertexArray)(GLuint array);
+
+static chgp_pfnGenVertexArrays host_glGenVertexArrays;
+static chgp_pfnDeleteVertexArrays host_glDeleteVertexArrays;
+static chgp_pfnBindVertexArray host_glBindVertexArray;
+static chgp_pfnIsVertexArray host_glIsVertexArray;
+static int vao_procs_state;
+
+static int resolve_vao_procs(void)
+{
+    if (vao_procs_state) return vao_procs_state > 0;
+    host_glGenVertexArrays = (chgp_pfnGenVertexArrays)eglGetProcAddress("glGenVertexArraysOES");
+    host_glDeleteVertexArrays = (chgp_pfnDeleteVertexArrays)eglGetProcAddress("glDeleteVertexArraysOES");
+    host_glBindVertexArray = (chgp_pfnBindVertexArray)eglGetProcAddress("glBindVertexArrayOES");
+    host_glIsVertexArray = (chgp_pfnIsVertexArray)eglGetProcAddress("glIsVertexArrayOES");
+    if (!host_glGenVertexArrays)
+        host_glGenVertexArrays = (chgp_pfnGenVertexArrays)eglGetProcAddress("glGenVertexArrays");
+    if (!host_glDeleteVertexArrays)
+        host_glDeleteVertexArrays = (chgp_pfnDeleteVertexArrays)eglGetProcAddress("glDeleteVertexArrays");
+    if (!host_glBindVertexArray)
+        host_glBindVertexArray = (chgp_pfnBindVertexArray)eglGetProcAddress("glBindVertexArray");
+    if (!host_glIsVertexArray)
+        host_glIsVertexArray = (chgp_pfnIsVertexArray)eglGetProcAddress("glIsVertexArray");
+    vao_procs_state = (host_glGenVertexArrays && host_glDeleteVertexArrays &&
+                       host_glBindVertexArray && host_glIsVertexArray) ? 1 : -1;
+    if (vao_procs_state < 0)
+        fprintf(stderr, "ch-gpu-host: no vertex-array-object entry points on host\n");
+    return vao_procs_state > 0;
+}
+
 static void append_u32(uint8_t **out, uint32_t v)
 {
     chgp_put32(out, v);
@@ -112,6 +166,14 @@ static void append_error_result(uint8_t **out, uint32_t result)
 {
     append_u32(out, result);
     append_u32(out, (uint32_t)eglGetError());
+}
+
+static uint32_t request_remaining(const uint8_t *req, uint32_t req_len,
+                                  const uint8_t *in)
+{
+    const uint8_t *end = req + req_len;
+    if (in < req || in >= end) return 0;
+    return (uint32_t)(end - in);
 }
 
 #include "generated_host.inc"
@@ -163,6 +225,151 @@ static int uniform_value_components(GLuint program, GLint location)
     return 1;
 }
 
+static uint32_t minimum_request_len(uint32_t opcode)
+{
+    switch (opcode) {
+    case CHGP_OP_EGL_GET_DISPLAY: return 4;
+    case CHGP_OP_EGL_INITIALIZE: return 4;
+    case CHGP_OP_EGL_QUERY_STRING: return 4;
+    case CHGP_OP_EGL_CHOOSE_CONFIG: return 8;
+    case CHGP_OP_EGL_BIND_API: return 4;
+    case CHGP_OP_EGL_CREATE_CONTEXT: return 12;
+    case CHGP_OP_EGL_CREATE_PBUFFER_SURFACE: return 8;
+    case CHGP_OP_EGL_MAKE_CURRENT: return 12;
+    case CHGP_OP_EGL_GET_CONFIG_ATTRIB: return 8;
+    case CHGP_OP_EGL_CREATE_WINDOW_SURFACE: return 12;
+    case CHGP_OP_EGL_DESTROY_SURFACE: return 4;
+    case CHGP_OP_EGL_DESTROY_CONTEXT: return 4;
+    case CHGP_OP_EGL_SWAP_BUFFERS: return 4;
+    case CHGP_OP_GL_GET_STRING: return 4;
+    case CHGP_OP_GL_CLEAR_COLOR: return 16;
+    case CHGP_OP_GL_CLEAR: return 4;
+    case CHGP_OP_GL_PIXEL_STOREI: return 8;
+    case CHGP_OP_GL_SHADER_SOURCE: return 8;
+    case CHGP_OP_GL_GET_SHADERIV:
+    case CHGP_OP_GL_GET_PROGRAMIV: return 8;
+    case CHGP_OP_GL_GET_SHADER_INFO_LOG:
+    case CHGP_OP_GL_GET_PROGRAM_INFO_LOG: return 8;
+    case CHGP_OP_GL_GET_ATTRIB_LOCATION:
+    case CHGP_OP_GL_GET_UNIFORM_LOCATION: return 8;
+    case CHGP_OP_GL_BIND_ATTRIB_LOCATION: return 12;
+    case CHGP_OP_GL_UNIFORM_FV:
+    case CHGP_OP_GL_UNIFORM_IV: return 16;
+    case CHGP_OP_GL_UNIFORM_MATRIX_FV: return 16;
+    case CHGP_OP_GL_GEN_OBJECTS: return 8;
+    case CHGP_OP_GL_DELETE_OBJECTS: return 8;
+    case CHGP_OP_GL_BUFFER_DATA: return 16;
+    case CHGP_OP_GL_BUFFER_SUB_DATA: return 12;
+    case CHGP_OP_GL_TEX_IMAGE_2D: return 36;
+    case CHGP_OP_GL_TEX_SUB_IMAGE_2D: return 36;
+    case CHGP_OP_GL_TEX_PARAMETER_FV:
+    case CHGP_OP_GL_TEX_PARAMETER_IV: return 12;
+    case CHGP_OP_GL_GET_INTEGERV:
+    case CHGP_OP_GL_GET_FLOATV:
+    case CHGP_OP_GL_GET_BOOLEANV: return 8;
+    case CHGP_OP_GL_SHADER_PRECISION_FORMAT: return 8;
+    case CHGP_OP_GL_VERTEX_ATTRIB_FV: return 8;
+    case CHGP_OP_GL_VERTEX_ATTRIB_POINTER: return 24;
+    case CHGP_OP_GL_READ_PIXELS: return 28;
+    case CHGP_OP_GL_GET_ACTIVE_ATTRIB:
+    case CHGP_OP_GL_GET_ACTIVE_UNIFORM: return 12;
+    case CHGP_OP_GL_GET_ATTACHED_SHADERS: return 8;
+    case CHGP_OP_GL_GET_BUFFER_PARAMETERIV: return 8;
+    case CHGP_OP_GL_GET_SHADER_SOURCE: return 8;
+    case CHGP_OP_GL_GET_STRINGI: return 8;
+    case CHGP_OP_GL_GET_TEX_PARAMETER_FV:
+    case CHGP_OP_GL_GET_TEX_PARAMETER_IV: return 8;
+    case CHGP_OP_GL_GET_UNIFORM_FV:
+    case CHGP_OP_GL_GET_UNIFORM_IV: return 8;
+    case CHGP_OP_GL_GET_VERTEX_ATTRIB_FV:
+    case CHGP_OP_GL_GET_VERTEX_ATTRIB_IV: return 8;
+    case CHGP_OP_GL_GET_VERTEX_ATTRIB_POINTERV: return 8;
+    case CHGP_OP_GL_SHADER_BINARY: return 12;
+    case CHGP_OP_GL_GET_FRAMEBUFFER_ATTACHMENT_PARAMETERIV: return 12;
+    case CHGP_OP_GL_GET_RENDERBUFFER_PARAMETERIV: return 8;
+    case CHGP_OP_GL_TEX_STORAGE_2D_EXT: return 20;
+    case CHGP_OP_GL_BIND_VERTEX_ARRAY: return 4;
+    case CHGP_OP_GL_IS_VERTEX_ARRAY: return 4;
+    case CHGP_OP_GL_COMPRESSED_TEX_IMAGE_2D: return 28;
+    case CHGP_OP_GL_COMPRESSED_TEX_SUB_IMAGE_2D: return 32;
+    case CHGP_OP_EGL_GET_CONFIGS: return 4;
+    case CHGP_OP_EGL_GET_CURRENT_SURFACE: return 4;
+    case CHGP_OP_EGL_QUERY_CONTEXT: return 8;
+    case CHGP_OP_EGL_QUERY_SURFACE: return 8;
+    case CHGP_OP_EGL_SWAP_INTERVAL: return 4;
+    case CHGP_OP_EGL_WAIT_NATIVE: return 4;
+    case CHGP_OP_EGL_COPY_BUFFERS: return 8;
+    case CHGP_OP_EGL_SURFACE_ATTRIB: return 12;
+    case CHGP_OP_EGL_CREATE_SYNC_KHR: return 8;
+    case CHGP_OP_EGL_DESTROY_SYNC_KHR: return 4;
+    case CHGP_OP_EGL_CLIENT_WAIT_SYNC_KHR: return 16;
+    case CHGP_OP_EGL_GET_SYNC_ATTRIB_KHR: return 8;
+    case CHGP_OP_EGL_CREATE_IMAGE_KHR: return 16;
+    case CHGP_OP_EGL_DESTROY_IMAGE_KHR: return 4;
+    case CHGP_OP_EGL_WAIT_SYNC_KHR: return 8;
+    default: return 0;
+    }
+}
+
+static size_t filter_extensions(const char *host, const char *const *allowed,
+                                size_t allowed_count, char *out, size_t out_size)
+{
+    size_t used = 0;
+    if (!out_size) return 0;
+    out[0] = 0;
+    if (!host) return 0;
+    while (*host && used + 2 < out_size) {
+        const char *end = strchr(host, ' ');
+        size_t len = end ? (size_t)(end - host) : strlen(host);
+        int keep = 0;
+        for (size_t i = 0; i < allowed_count; i++) {
+            if (strlen(allowed[i]) == len && !memcmp(host, allowed[i], len)) {
+                keep = 1;
+                break;
+            }
+        }
+        if (keep && used + len + 1 < out_size) {
+            memcpy(out + used, host, len);
+            used += len;
+            out[used++] = ' ';
+        }
+        if (!end) break;
+        host = end + 1;
+    }
+    if (used) used--;
+    out[used] = 0;
+    return used;
+}
+
+static int source_has_float_precision(const char *src, size_t len)
+{
+    const char precision[] = "precision";
+    const char floatname[] = "float";
+    for (size_t i = 0; i + sizeof(precision) - 1 <= len; i++) {
+        if (memcmp(src + i, precision, sizeof(precision) - 1)) continue;
+        size_t end = i + sizeof(precision) - 1;
+        while (end < len && src[end] != ';') end++;
+        for (size_t j = i + sizeof(precision) - 1;
+             j + sizeof(floatname) - 1 <= end; j++) {
+            if (!memcmp(src + j, floatname, sizeof(floatname) - 1)) return 1;
+        }
+    }
+    return 0;
+}
+
+static size_t precision_insert_offset(const char *src, size_t len)
+{
+    size_t pos = 0;
+    while (pos < len && (src[pos] == ' ' || src[pos] == '\t' ||
+                         src[pos] == '\r' || src[pos] == '\n')) pos++;
+    if (pos + 8 <= len && !memcmp(src + pos, "#version", 8)) {
+        while (pos < len && src[pos] != '\n') pos++;
+        if (pos < len) pos++;
+        return pos;
+    }
+    return 0;
+}
+
 static size_t handle_request(uint32_t opcode, const uint8_t *req,
                              uint32_t req_len, uint8_t *rsp)
 {
@@ -172,8 +379,8 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
     static uint64_t op_counts[4096];
     static uint64_t op_req_bytes[4096];
     static uint64_t readpixel_bytes;
+    static uint64_t readpixel_ns;
     static time_t last_stats;
-    (void)req_len;
 
     pthread_mutex_lock(&gl_lock);
     if (opcode < sizeof(seen)) {
@@ -181,7 +388,8 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         op_req_bytes[opcode] += req_len;
         if (!seen[opcode]) {
             seen[opcode] = 1;
-            fprintf(stderr, "ch-gpu-host: first opcode %u len=%u\n", opcode, req_len);
+            if (chgp_host_verbose())
+                fprintf(stderr, "ch-gpu-host: first opcode %u len=%u\n", opcode, req_len);
         }
         if (opcode == CHGP_OP_GL_READ_PIXELS && req_len >= 28) {
             uint32_t pixbytes = (uint32_t)req[24] | ((uint32_t)req[25] << 8) |
@@ -191,12 +399,13 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
             uint32_t h = (uint32_t)req[12] | ((uint32_t)req[13] << 8) |
                          ((uint32_t)req[14] << 16) | ((uint32_t)req[15] << 24);
             readpixel_bytes += pixbytes;
-            if (op_counts[opcode] <= 8 || !(op_counts[opcode] % 60))
+            if (chgp_host_stats() &&
+                (op_counts[opcode] <= 8 || !(op_counts[opcode] % 60)))
                 fprintf(stderr, "ch-gpu-host: readpix count=%llu %ux%u bytes=%u\n",
                         (unsigned long long)op_counts[opcode], w, h, pixbytes);
         }
         time_t now = time(NULL);
-        if (now - last_stats >= 5) {
+        if (chgp_host_stats() && now - last_stats >= 5) {
             last_stats = now;
             fprintf(stderr,
                     "ch-gpu-host: stats eglswap=%llu drawA=%llu drawE=%llu readpix=%llu bufdata=%llu teximg=%llu texsub=%llu compile=%llu link=%llu useprog=%llu rpbytes=%llu\n",
@@ -211,7 +420,15 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
                     (unsigned long long)op_counts[CHGP_OP_GLLINKPROGRAM],
                     (unsigned long long)op_counts[CHGP_OP_GLUSEPROGRAM],
                     (unsigned long long)readpixel_bytes);
+            if (op_counts[CHGP_OP_GL_READ_PIXELS])
+                fprintf(stderr, "ch-gpu-host: readpix avg=%.3f ms total=%.3f s\n",
+                        (double)readpixel_ns / (double)op_counts[CHGP_OP_GL_READ_PIXELS] / 1e6,
+                        (double)readpixel_ns / 1e9);
         }
+    }
+    if (req_len < minimum_request_len(opcode)) {
+        append_u32(&out, 0);
+        goto request_done;
     }
     switch (opcode) {
     case CHGP_OP_PING:
@@ -237,6 +454,18 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         uint32_t name = chgp_get32(&in);
         const char *s = ensure_display() ?
             eglQueryString(host_display, (EGLint)name) : NULL;
+        char filtered[8192];
+        static const char *const egl_allowed[] = {
+            "EGL_KHR_fence_sync",
+            "EGL_KHR_wait_sync",
+            "EGL_KHR_surfaceless_context",
+        };
+        if ((EGLint)name == EGL_EXTENSIONS) {
+            filter_extensions(s, egl_allowed,
+                              sizeof(egl_allowed) / sizeof(egl_allowed[0]),
+                              filtered, sizeof(filtered));
+            s = filtered;
+        }
         uint32_t len = s ? (uint32_t)strlen(s) + 1u : 0u;
         append_error_result(&out, len);
         if (len) {
@@ -250,6 +479,11 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         uint32_t max_configs = chgp_get32(&in);
         EGLint attrs[128];
         uint32_t n = count > 63 ? 63 : count;
+        if (req_len < 8 + n * 8) {
+            append_error_result(&out, 0);
+            append_u32(&out, 0);
+            break;
+        }
         for (uint32_t i = 0; i < n * 2; i++) attrs[i] = (EGLint)chgp_get32(&in);
         attrs[n * 2] = EGL_NONE;
         if (!ensure_display()) {
@@ -263,11 +497,50 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         EGLint query_size = max_configs ? (EGLint)max_configs : 64;
         EGLBoolean ok = eglChooseConfig(host_display, attrs, host_configs,
                                         query_size, &num);
-        fprintf(stderr, "ch-gpu-host: choose count=%u max=%u ok=%d num=%d err=%x attrs=",
-                count, max_configs, (int)ok, (int)num, (unsigned)eglGetError());
-        for (uint32_t i = 0; i < n; i++)
-            fprintf(stderr, "[%x=%x]", (unsigned)attrs[i * 2], (unsigned)attrs[i * 2 + 1]);
-        fprintf(stderr, "\n");
+        if ((!ok || !num) && n) {
+            /* Window surfaces are represented by host pbuffers. Mesa's
+             * surfaceless platform exposes pbuffer-only configs, while
+             * Android-era Chromium often requires EGL_WINDOW_BIT and sometimes
+             * EGL_BIND_TO_TEXTURE_RGBA even when it never uses texture-bound
+             * pbuffers. Without this compatibility retry the browser receives
+             * no config, then uses EGL object ID zero and renders without a
+             * real context. */
+            EGLint relaxed[128];
+            uint32_t pairs = 0;
+            int changed = 0;
+            for (uint32_t i = 0; i < n; i++) {
+                EGLint name = attrs[i * 2];
+                EGLint value = attrs[i * 2 + 1];
+                if (name == EGL_BIND_TO_TEXTURE_RGB ||
+                    name == EGL_BIND_TO_TEXTURE_RGBA) {
+                    changed = 1;
+                    continue;
+                }
+                if (name == EGL_SURFACE_TYPE && (value & EGL_WINDOW_BIT)) {
+                    value = (value & ~EGL_WINDOW_BIT) | EGL_PBUFFER_BIT;
+                    changed = 1;
+                }
+                relaxed[pairs * 2] = name;
+                relaxed[pairs * 2 + 1] = value;
+                pairs++;
+            }
+            if (changed) {
+                relaxed[pairs * 2] = EGL_NONE;
+                num = 0;
+                ok = eglChooseConfig(host_display, relaxed, host_configs,
+                                     query_size, &num);
+                if (chgp_host_verbose())
+                    fprintf(stderr, "ch-gpu-host: choose retried with pbuffer-compatible attrs, ok=%d num=%d err=%x\n",
+                            (int)ok, (int)num, (unsigned)eglGetError());
+            }
+        }
+        if (chgp_host_verbose()) {
+            fprintf(stderr, "ch-gpu-host: choose count=%u max=%u ok=%d num=%d err=%x attrs=",
+                    count, max_configs, (int)ok, (int)num, (unsigned)eglGetError());
+            for (uint32_t i = 0; i < n; i++)
+                fprintf(stderr, "[%x=%x]", (unsigned)attrs[i * 2], (unsigned)attrs[i * 2 + 1]);
+            fprintf(stderr, "\n");
+        }
         append_error_result(&out, ok ? 1u : 0u);
         append_u32(&out, (uint32_t)num);
         for (EGLint i = 0; ok && i < num; i++) {
@@ -283,14 +556,21 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
     }
     case CHGP_OP_EGL_CREATE_CONTEXT: {
         uint32_t cfgid = chgp_get32(&in);
+        uint32_t shareid = chgp_get32(&in);
         uint32_t count = chgp_get32(&in);
         EGLint attrs[64];
         uint32_t n = count > 31 ? 31 : count;
+        if (req_len < 12 + n * 8) {
+            append_error_result(&out, 0);
+            break;
+        }
         for (uint32_t i = 0; i < n * 2; i++) attrs[i] = (EGLint)chgp_get32(&in);
         attrs[n * 2] = EGL_NONE;
         EGLConfig cfg = (EGLConfig)object_get((void **)configs, cfgid);
-        EGLContext ctx = ensure_display() && cfg ?
-            eglCreateContext(host_display, cfg, EGL_NO_CONTEXT, attrs) : EGL_NO_CONTEXT;
+        EGLContext share = shareid ?
+            (EGLContext)object_get((void **)contexts, shareid) : EGL_NO_CONTEXT;
+        EGLContext ctx = ensure_display() && cfg && (!shareid || share) ?
+            eglCreateContext(host_display, cfg, share, attrs) : EGL_NO_CONTEXT;
         append_error_result(&out, object_store((void **)contexts, ctx));
         break;
     }
@@ -299,6 +579,10 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         uint32_t count = chgp_get32(&in);
         EGLint attrs[64];
         uint32_t n = count > 31 ? 31 : count;
+        if (req_len < 8 + n * 8) {
+            append_error_result(&out, 0);
+            break;
+        }
         for (uint32_t i = 0; i < n * 2; i++) attrs[i] = (EGLint)chgp_get32(&in);
         attrs[n * 2] = EGL_NONE;
         EGLConfig cfg = (EGLConfig)object_get((void **)configs, cfgid);
@@ -316,9 +600,10 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         EGLContext ctx = (EGLContext)object_get((void **)contexts, ctxid);
         EGLBoolean ok = ensure_display() &&
             eglMakeCurrent(host_display, draw, read, ctx);
-        fprintf(stderr, "ch-gpu-host: makecurrent ok=%d err=%x surf=%u/%u ctx=%u host=%p/%p\n",
-                (int)ok, (unsigned)eglGetError(), drawid, readid, ctxid,
-                (void *)draw, (void *)ctx);
+        if (chgp_host_verbose() || !ok)
+            fprintf(stderr, "ch-gpu-host: makecurrent ok=%d err=%x surf=%u/%u ctx=%u host=%p/%p\n",
+                    (int)ok, (unsigned)eglGetError(), drawid, readid, ctxid,
+                    (void *)draw, (void *)ctx);
         append_error_result(&out, ok ? 1u : 0u);
         break;
     }
@@ -388,8 +673,31 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
             s = (const GLubyte *)"OpenGL ES 2.0 (ch-gpu-bridge)";
         else if ((GLenum)name == GL_SHADING_LANGUAGE_VERSION)
             s = (const GLubyte *)"OpenGL ES GLSL ES 1.00";
-        else if ((GLenum)name == GL_EXTENSIONS)
-            s = (const GLubyte *)"GL_EXT_blend_minmax GL_EXT_multi_draw_arrays GL_OES_compressed_ETC1_RGB8_texture GL_OES_depth24 GL_OES_element_index_uint GL_OES_fbo_render_mipmap GL_OES_rgb8_rgba8 GL_OES_standard_derivatives GL_OES_stencil8 GL_OES_texture_npot GL_OES_vertex_half_float GL_EXT_texture_format_BGRA8888 GL_EXT_read_format_bgra GL_OES_texture_float GL_OES_texture_half_float GL_OES_texture_half_float_linear GL_EXT_texture_storage GL_OES_surfaceless_context";
+        else if ((GLenum)name == GL_EXTENSIONS) {
+            static const char *const gl_allowed[] = {
+                "GL_EXT_blend_minmax",
+                "GL_OES_compressed_ETC1_RGB8_texture",
+                "GL_EXT_texture_format_BGRA8888",
+                "GL_EXT_read_format_bgra",
+                "GL_EXT_texture_storage",
+                "GL_OES_texture_float",
+                "GL_OES_texture_half_float",
+                "GL_OES_texture_half_float_linear",
+                "GL_OES_vertex_array_object",
+            };
+            static char filtered[8192];
+            size_t used = filter_extensions((const char *)s, gl_allowed,
+                              sizeof(gl_allowed) / sizeof(gl_allowed[0]),
+                              filtered, sizeof(filtered));
+            static const char emulated[] =
+                "GL_OES_mapbuffer GL_EXT_map_buffer_range GL_EXT_discard_framebuffer";
+            if (used + 1 + sizeof(emulated) - 1 < sizeof(filtered)) {
+                if (used) filtered[used++] = ' ';
+                memcpy(filtered + used, emulated, sizeof(emulated) - 1);
+                filtered[used + sizeof(emulated) - 1] = 0;
+            }
+            s = (const GLubyte *)filtered;
+        }
         uint32_t len = s ? (uint32_t)strlen((const char *)s) + 1u : 0u;
         append_u32(&out, len);
         if (len) {
@@ -415,6 +723,30 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         glFinish();
         append_u32(&out, 1);
         break;
+    case CHGP_OP_GL_PIXEL_STOREI: {
+        if (req_len != 8) {
+            append_u32(&out, 0);
+            break;
+        }
+        GLenum pname = chgp_get32(&in);
+        GLint param = (GLint)chgp_get32(&in);
+        glPixelStorei(pname, param);
+        append_u32(&out, 1);
+        break;
+    }
+    case CHGP_OP_GET_STATS: {
+        uint64_t count = op_counts[CHGP_OP_GL_READ_PIXELS];
+        append_u32(&out, (uint32_t)count);
+        append_u32(&out, (uint32_t)(count >> 32));
+        append_u32(&out, (uint32_t)readpixel_bytes);
+        append_u32(&out, (uint32_t)(readpixel_bytes >> 32));
+        append_u32(&out, (uint32_t)readpixel_ns);
+        append_u32(&out, (uint32_t)(readpixel_ns >> 32));
+        append_u32(&out, (uint32_t)op_counts[CHGP_OP_EGL_SWAP_BUFFERS]);
+        append_u32(&out, (uint32_t)op_counts[CHGP_OP_GLDRAWARRAYS]);
+        append_u32(&out, (uint32_t)op_counts[CHGP_OP_GLDRAWELEMENTS]);
+        break;
+    }
 
     case CHGP_OP_GL_SHADER_SOURCE: {
         GLuint shader = chgp_get32(&in);
@@ -428,8 +760,13 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         char **copies = calloc(count, sizeof(*copies));
         int valid = strings && lengths && copies;
         for (uint32_t i = 0; valid && i < count; i++) {
-            uint32_t slen = chgp_get32(&in);
-            if (slen > CHGP_MAX_PAYLOAD || (uint32_t)(req + req_len - in) < slen) {
+            uint32_t slen;
+            if (request_remaining(req, req_len, in) < 4) {
+                valid = 0;
+                break;
+            }
+            slen = chgp_get32(&in);
+            if (slen > CHGP_MAX_PAYLOAD || request_remaining(req, req_len, in) < slen) {
                 valid = 0;
                 break;
             }
@@ -444,7 +781,45 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
             strings[i] = copies[i];
             lengths[i] = (GLint)slen;
         }
-        if (valid) glShaderSource(shader, (GLsizei)count, strings, lengths);
+        char *patched_source = NULL;
+        GLsizei shader_count = (GLsizei)count;
+        if (valid && count && shader < MAX_SHADER_IDS &&
+            shader_types[shader] == GL_FRAGMENT_SHADER) {
+            size_t total = 0;
+            for (uint32_t i = 0; i < count; i++) total += (size_t)lengths[i];
+            if (total && total < CHGP_MAX_PAYLOAD) {
+                char *joined = malloc(total + 1);
+                if (joined) {
+                    size_t pos = 0;
+                    for (uint32_t i = 0; i < count; i++) {
+                        memcpy(joined + pos, copies[i], (size_t)lengths[i]);
+                        pos += (size_t)lengths[i];
+                    }
+                    joined[total] = 0;
+                    if (!source_has_float_precision(joined, total)) {
+                        static const char default_precision[] = "precision mediump float;\n";
+                        size_t plen = sizeof(default_precision) - 1;
+                        size_t insert = precision_insert_offset(joined, total);
+                        patched_source = malloc(total + plen + 1);
+                        if (patched_source) {
+                            memcpy(patched_source, joined, insert);
+                            memcpy(patched_source + insert, default_precision, plen);
+                            memcpy(patched_source + insert + plen, joined + insert, total - insert);
+                            patched_source[total + plen] = 0;
+                            strings[0] = patched_source;
+                            lengths[0] = (GLint)(total + plen);
+                            shader_count = 1;
+                            if (chgp_host_verbose())
+                                fprintf(stderr, "ch-gpu-host: added default fragment precision to shader %u\n",
+                                        (unsigned)shader);
+                        }
+                    }
+                    free(joined);
+                }
+            }
+        }
+        if (valid) glShaderSource(shader, shader_count, strings, lengths);
+        free(patched_source);
         for (uint32_t i = 0; i < count; i++) free(copies ? copies[i] : NULL);
         free(strings); free(lengths); free(copies);
         append_u32(&out, valid ? 1u : 0u);
@@ -491,7 +866,7 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLuint program = chgp_get32(&in);
         uint32_t slen = chgp_get32(&in);
         GLint result = -1;
-        if (slen && slen < 4096 && (uint32_t)(req + req_len - in) >= slen) {
+        if (slen && slen < 4096 && request_remaining(req, req_len, in) >= slen) {
             char *name = malloc(slen + 1);
             if (name) {
                 memcpy(name, in, slen);
@@ -510,27 +885,29 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLuint program = chgp_get32(&in);
         GLuint index = chgp_get32(&in);
         uint32_t slen = chgp_get32(&in);
-        if (slen && slen < 4096 && (uint32_t)(req + req_len - in) >= slen) {
+        int valid = 0;
+        if (slen && slen < 4096 && request_remaining(req, req_len, in) >= slen) {
             char *name = malloc(slen + 1);
             if (name) {
                 memcpy(name, in, slen);
                 name[slen] = 0;
                 glBindAttribLocation(program, index, name);
                 free(name);
+                valid = 1;
             }
         }
-        append_u32(&out, 1);
+        append_u32(&out, valid ? 1u : 0u);
         break;
     }
     case CHGP_OP_GL_UNIFORM_FV:
     case CHGP_OP_GL_UNIFORM_IV: {
         uint32_t width = chgp_get32(&in);
-        uint32_t is_float = chgp_get32(&in);
+        (void)chgp_get32(&in);
         GLint location = (GLint)chgp_get32(&in);
         GLsizei count = (GLsizei)chgp_get32(&in);
-        uint32_t elems = (uint32_t)count * width;
-        if (width < 1 || width > 4 || count < 0 ||
-            (uint32_t)(req + req_len - in) < elems * 4) {
+        uint64_t elems = count > 0 ? (uint64_t)count * width : 0;
+        if (width < 1 || width > 4 || count < 0 || elems > CHGP_MAX_PAYLOAD / 4 ||
+            request_remaining(req, req_len, in) < elems * 4) {
             append_u32(&out, 0);
             break;
         }
@@ -555,9 +932,9 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLint location = (GLint)chgp_get32(&in);
         GLsizei count = (GLsizei)chgp_get32(&in);
         GLboolean transpose = (GLboolean)chgp_get32(&in);
-        uint32_t elems = (uint32_t)count * dimension * dimension;
-        if (dimension < 2 || dimension > 4 || count < 0 ||
-            (uint32_t)(req + req_len - in) < elems * 4) {
+        uint64_t elems = count > 0 ? (uint64_t)count * dimension * dimension : 0;
+        if (dimension < 2 || dimension > 4 || count < 0 || elems > CHGP_MAX_PAYLOAD / 4 ||
+            request_remaining(req, req_len, in) < elems * 4) {
             append_u32(&out, 0);
             break;
         }
@@ -577,7 +954,8 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
             if (kind == 0) glGenBuffers(n, objects);
             else if (kind == 1) glGenTextures(n, objects);
             else if (kind == 2) glGenFramebuffers(n, objects);
-            else glGenRenderbuffers(n, objects);
+            else if (kind == 3) glGenRenderbuffers(n, objects);
+            else if (kind == 4 && resolve_vao_procs()) host_glGenVertexArrays(n, objects);
         }
         append_u32(&out, (uint32_t)n);
         for (GLsizei i = 0; i < n; i++) append_u32(&out, objects[i]);
@@ -587,18 +965,21 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
     case CHGP_OP_GL_DELETE_OBJECTS: {
         uint32_t kind = chgp_get32(&in);
         GLsizei n = (GLsizei)chgp_get32(&in);
-        if (n >= 0 && n <= 4096 && (uint32_t)(req + req_len - in) >= (uint32_t)n * 4) {
+        int valid = 0;
+        if (n >= 0 && n <= 4096 && request_remaining(req, req_len, in) >= (uint32_t)n * 4) {
             GLuint *objects = calloc((size_t)n + 1, sizeof(*objects));
             for (GLsizei i = 0; objects && i < n; i++) objects[i] = chgp_get32(&in);
             if (objects) {
                 if (kind == 0) glDeleteBuffers(n, objects);
                 else if (kind == 1) glDeleteTextures(n, objects);
                 else if (kind == 2) glDeleteFramebuffers(n, objects);
-                else glDeleteRenderbuffers(n, objects);
+                else if (kind == 3) glDeleteRenderbuffers(n, objects);
+                else if (kind == 4 && resolve_vao_procs()) host_glDeleteVertexArrays(n, objects);
                 free(objects);
+                valid = 1;
             }
         }
-        append_u32(&out, 1);
+        append_u32(&out, valid ? 1u : 0u);
         break;
     }
     case CHGP_OP_GL_BUFFER_DATA: {
@@ -607,9 +988,11 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLenum usage = chgp_get32(&in);
         uint32_t present = chgp_get32(&in);
         const void *data = NULL;
-        if (present && (uint32_t)(req + req_len - in) >= present) {
-            data = in;
+        if (present && request_remaining(req, req_len, in) < present) {
+            append_u32(&out, 0);
+            break;
         }
+        if (present) data = in;
         glBufferData(target, (GLsizeiptr)size, data, usage);
         append_u32(&out, 1);
         break;
@@ -618,8 +1001,11 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLenum target = chgp_get32(&in);
         uint32_t offset = chgp_get32(&in);
         uint32_t size = chgp_get32(&in);
-        if ((uint32_t)(req + req_len - in) >= size)
-            glBufferSubData(target, (GLintptr)offset, (GLsizeiptr)size, in);
+        if (request_remaining(req, req_len, in) < size) {
+            append_u32(&out, 0);
+            break;
+        }
+        glBufferSubData(target, (GLintptr)offset, (GLsizeiptr)size, in);
         append_u32(&out, 1);
         break;
     }
@@ -634,7 +1020,11 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLenum type = chgp_get32(&in);
         uint32_t bytes = chgp_get32(&in);
         const void *pixels = NULL;
-        if (bytes && (uint32_t)(req + req_len - in) >= bytes) pixels = in;
+        if (bytes && request_remaining(req, req_len, in) < bytes) {
+            append_u32(&out, 0);
+            break;
+        }
+        if (bytes) pixels = in;
         glTexImage2D(target, level, internalformat, width, height, border,
                      format, type, pixels);
         append_u32(&out, 1);
@@ -650,9 +1040,12 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLenum format = chgp_get32(&in);
         GLenum type = chgp_get32(&in);
         uint32_t bytes = chgp_get32(&in);
-        if ((uint32_t)(req + req_len - in) >= bytes)
-            glTexSubImage2D(target, level, xoffset, yoffset, width, height,
-                            format, type, in);
+        if (request_remaining(req, req_len, in) < bytes) {
+            append_u32(&out, 0);
+            break;
+        }
+        glTexSubImage2D(target, level, xoffset, yoffset, width, height,
+                        format, type, in);
         append_u32(&out, 1);
         break;
     }
@@ -661,12 +1054,15 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLenum target = chgp_get32(&in);
         GLenum pname = chgp_get32(&in);
         uint32_t count = chgp_get32(&in);
-        if (count && (uint32_t)(req + req_len - in) >= count * 4) {
-            if (opcode == CHGP_OP_GL_TEX_PARAMETER_FV)
-                glTexParameterfv(target, pname, (const GLfloat *)in);
-            else
-                glTexParameteriv(target, pname, (const GLint *)in);
+        if (!count || count > CHGP_MAX_PAYLOAD / 4 ||
+            request_remaining(req, req_len, in) < (uint64_t)count * 4) {
+            append_u32(&out, 0);
+            break;
         }
+        if (opcode == CHGP_OP_GL_TEX_PARAMETER_FV)
+            glTexParameterfv(target, pname, (const GLfloat *)in);
+        else
+            glTexParameteriv(target, pname, (const GLint *)in);
         append_u32(&out, 1);
         break;
     }
@@ -711,12 +1107,15 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         uint32_t width = chgp_get32(&in);
         GLuint index = chgp_get32(&in);
         const GLfloat *v = (const GLfloat *)in;
-        if ((uint32_t)(req + req_len - in) >= width * 4) {
-            if (width == 1) glVertexAttrib1fv(index, v);
-            else if (width == 2) glVertexAttrib2fv(index, v);
-            else if (width == 3) glVertexAttrib3fv(index, v);
-            else if (width == 4) glVertexAttrib4fv(index, v);
+        if (width < 1 || width > 4 ||
+            request_remaining(req, req_len, in) < width * 4) {
+            append_u32(&out, 0);
+            break;
         }
+        if (width == 1) glVertexAttrib1fv(index, v);
+        else if (width == 2) glVertexAttrib2fv(index, v);
+        else if (width == 3) glVertexAttrib3fv(index, v);
+        else glVertexAttrib4fv(index, v);
         append_u32(&out, 1);
         break;
     }
@@ -739,16 +1138,17 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLenum format = chgp_get32(&in);
         GLenum type = chgp_get32(&in);
         uint32_t bytes = chgp_get32(&in);
-        uint8_t *pixels;
+        struct timespec t0, t1;
         if (bytes > CHGP_MAX_PAYLOAD - 4) bytes = 0;
-        pixels = calloc(bytes ? bytes : 1, 1);
-        if (pixels && bytes) glReadPixels(x, y, width, height, format, type, pixels);
         append_u32(&out, bytes);
         if (bytes) {
-            memcpy(out, pixels, bytes);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            glReadPixels(x, y, width, height, format, type, out);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            readpixel_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull +
+                            (uint64_t)(t1.tv_nsec - t0.tv_nsec);
             out += bytes;
         }
-        free(pixels);
         break;
     }
     case CHGP_OP_GL_GET_ACTIVE_ATTRIB:
@@ -910,11 +1310,17 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLint n = (GLint)chgp_get32(&in);
         GLenum binaryformat = chgp_get32(&in);
         GLint length = (GLint)chgp_get32(&in);
-        if (n < 0 || n > 256 || length < 0) break;
+        if (n < 0 || n > 256 || length < 0 ||
+            request_remaining(req, req_len, in) < (uint32_t)n * 4) break;
         GLuint *shaders = calloc((size_t)n + 1, sizeof(*shaders));
         for (GLint i = 0; shaders && i < n; i++) shaders[i] = chgp_get32(&in);
         const void *binary = NULL;
-        if (length && (uint32_t)(req + req_len - in) >= (uint32_t)length) binary = in;
+        if (length && request_remaining(req, req_len, in) < (uint32_t)length) {
+            free(shaders);
+            append_u32(&out, 0);
+            break;
+        }
+        if (length) binary = in;
         if (shaders && n) glShaderBinary(n, shaders, binaryformat, binary, length);
         free(shaders);
         append_u32(&out, 1);
@@ -947,6 +1353,22 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         append_u32(&out, 1);
         break;
     }
+    case CHGP_OP_GL_BIND_VERTEX_ARRAY: {
+        GLuint array = chgp_get32(&in);
+        if (resolve_vao_procs()) {
+            host_glBindVertexArray(array);
+            append_u32(&out, 1);
+        } else {
+            append_u32(&out, 0);
+        }
+        break;
+    }
+    case CHGP_OP_GL_IS_VERTEX_ARRAY: {
+        GLuint array = chgp_get32(&in);
+        GLboolean result = resolve_vao_procs() ? host_glIsVertexArray(array) : 0;
+        append_u32(&out, result ? 1u : 0u);
+        break;
+    }
     case CHGP_OP_GL_COMPRESSED_TEX_IMAGE_2D: {
         GLenum target = chgp_get32(&in);
         GLint level = (GLint)chgp_get32(&in);
@@ -956,7 +1378,11 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLint border = (GLint)chgp_get32(&in);
         uint32_t bytes = chgp_get32(&in);
         const void *data = NULL;
-        if (bytes && (uint32_t)(req + req_len - in) >= bytes) data = in;
+        if (bytes && request_remaining(req, req_len, in) < bytes) {
+            append_u32(&out, 0);
+            break;
+        }
+        if (bytes) data = in;
         glCompressedTexImage2D(target, level, internalformat, width, height,
                                border, (GLsizei)bytes, data);
         append_u32(&out, 1);
@@ -971,9 +1397,12 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         GLsizei height = (GLsizei)chgp_get32(&in);
         GLenum format = chgp_get32(&in);
         uint32_t bytes = chgp_get32(&in);
-        if ((uint32_t)(req + req_len - in) >= bytes)
-            glCompressedTexSubImage2D(target, level, xoffset, yoffset, width,
-                                      height, format, (GLsizei)bytes, in);
+        if (request_remaining(req, req_len, in) < bytes) {
+            append_u32(&out, 0);
+            break;
+        }
+        glCompressedTexSubImage2D(target, level, xoffset, yoffset, width,
+                                  height, format, (GLsizei)bytes, in);
         append_u32(&out, 1);
         break;
     }
@@ -1074,6 +1503,10 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         uint32_t count = chgp_get32(&in);
         EGLint attrs[64];
         uint32_t n = count > 31 ? 31 : count;
+        if (req_len < 8 + n * 8) {
+            append_u32(&out, 0);
+            break;
+        }
         for (uint32_t i = 0; i < n * 2; i++) attrs[i] = (EGLint)chgp_get32(&in);
         attrs[n * 2] = EGL_NONE;
         EGLAttrib attrs64[64];
@@ -1118,6 +1551,10 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         uint32_t count = chgp_get32(&in);
         EGLint attrs[64];
         uint32_t n = count > 31 ? 31 : count;
+        if (req_len < 16 + n * 8) {
+            append_u32(&out, 0);
+            break;
+        }
         for (uint32_t i = 0; i < n * 2; i++) attrs[i] = (EGLint)chgp_get32(&in);
         EGLAttrib attrs64[64];
         for (uint32_t i = 0; i < n * 2; i++) attrs64[i] = (EGLAttrib)attrs[i];
@@ -1153,6 +1590,7 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
         }
         break;
     }
+request_done:
     pthread_mutex_unlock(&gl_lock);
     return (size_t)(out - rsp);
 }
@@ -1160,64 +1598,48 @@ static size_t handle_request(uint32_t opcode, const uint8_t *req,
 static void *client_thread(void *arg)
 {
     int fd = (int)(intptr_t)arg;
-    uint32_t sequence = 0;
+    uint8_t *rsp = malloc(CHGP_MAX_PAYLOAD + sizeof(struct chgp_header));
+    if (!rsp) {
+        close(fd);
+        return NULL;
+    }
     for (;;) {
         struct chgp_header hdr;
         if (read_all(fd, &hdr, sizeof(hdr)) < 0) break;
         if (hdr.magic != CHGP_MAGIC || hdr.length > CHGP_MAX_PAYLOAD) break;
         uint8_t *req = malloc(hdr.length ? hdr.length : 1);
-        uint8_t *rsp = malloc(CHGP_MAX_PAYLOAD + sizeof(struct chgp_header));
-        if (!req || !rsp) break;
-        if (read_all(fd, req, hdr.length) < 0) break;
+        if (!req) break;
+        if (read_all(fd, req, hdr.length) < 0) {
+            free(req);
+            break;
+        }
         size_t rsp_len = handle_request(hdr.opcode, req, hdr.length,
                                         rsp + sizeof(hdr));
+        int no_reply = (hdr.sequence & CHGP_SEQUENCE_NO_REPLY) != 0;
         struct chgp_header out = {
             .magic = CHGP_MAGIC,
             .opcode = hdr.opcode,
             .length = (uint32_t)rsp_len,
-            .sequence = hdr.sequence ? hdr.sequence : ++sequence,
+            .sequence = hdr.sequence,
         };
         memcpy(rsp, &out, sizeof(out));
-        if (write_all(fd, rsp, sizeof(out) + rsp_len) < 0) break;
         free(req);
-        free(rsp);
+        if (!no_reply && write_all(fd, rsp, sizeof(out) + rsp_len) < 0) break;
     }
+    free(rsp);
     close(fd);
     return NULL;
 }
 
-int main(int argc, char **argv)
+static void *accept_loop(void *arg)
 {
-    int port = argc > 1 ? atoi(argv[1]) : CHGP_DEFAULT_PORT;
-    int one = 1;
-    signal(SIGPIPE, SIG_IGN);
-
-    int server = socket(AF_INET, SOCK_STREAM, 0);
-    if (server < 0) {
-        perror("socket");
-        return 1;
-    }
-    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons((uint16_t)port);
-    if (bind(server, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("bind");
-        return 1;
-    }
-    if (listen(server, 8) < 0) {
-        perror("listen");
-        return 1;
-    }
-    fprintf(stderr, "ch-gpu-host: listening on port %d\n", port);
+    int server = (int)(intptr_t)arg;
     for (;;) {
         int fd = accept(server, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR) continue;
             perror("accept");
-            return 1;
+            return NULL;
         }
         pthread_t thread;
         if (pthread_create(&thread, NULL, client_thread,
@@ -1227,4 +1649,41 @@ int main(int argc, char **argv)
             close(fd);
         }
     }
+}
+
+/* Start the host rendering server in a detached background thread.
+ * Returns 0 on success, -1 with errno set on failure. Usable both from the
+ * standalone binary (host_main.c) and embedded inside the QEMU machine. */
+int ch_gpu_host_start(uint16_t port)
+{
+    int one = 1;
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    if (server < 0) {
+        perror("socket");
+        return -1;
+    }
+    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+    if (bind(server, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("bind");
+        close(server);
+        return -1;
+    }
+    if (listen(server, 8) < 0) {
+        perror("listen");
+        close(server);
+        return -1;
+    }
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, accept_loop,
+                       (void *)(intptr_t)server) != 0) {
+        close(server);
+        return -1;
+    }
+    pthread_detach(thread);
+    return 0;
 }

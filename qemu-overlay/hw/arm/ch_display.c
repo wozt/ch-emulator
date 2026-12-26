@@ -68,6 +68,9 @@ typedef struct ChDisplayState {
     int height;
     int64_t last_redraw_ns;
     uint64_t last_signature;
+    bool native_ui;
+    uint32_t *osd;
+    bool osd_valid;
 } ChDisplayState;
 
 typedef struct ChGwinPlane {
@@ -459,6 +462,49 @@ static void ch_render_plane(ChDisplayState *s, ChGwinPlane *p,
     g_free(row);
 }
 
+/* The stock UI normally has one full-screen ARGB plane. Compare actual
+ * guest rows: firmware can repaint in place without changing any GOP regs. */
+static void ch_native_update(ChDisplayState *s, ChGwinPlane *p, uint32_t *fb,
+                             int stride, const uint32_t *video)
+{
+    uint32_t row[1920];
+    int first = 1080, last = -1;
+
+    if (!s->osd) {
+        s->osd = g_new(uint32_t, 1920 * 1080);
+    }
+    for (int y = 0; y < 1080; y++) {
+        uint32_t *prev = s->osd + y * 1920;
+        uint32_t *dst = fb + y * stride;
+        if (!ch_read_guest_iova(p->addr + (uint64_t)y * p->pitch,
+                                row, sizeof(row))) {
+            memset(row, 0, sizeof(row));
+        }
+        if (!video && s->osd_valid && !memcmp(prev, row, sizeof(row))) {
+            continue;
+        }
+        first = MIN(first, y);
+        last = y;
+        if (!video) {
+            memcpy(prev, row, sizeof(row));
+            memset(dst, 0, sizeof(row));
+        } else {
+            memcpy(dst, video + y * 1920, sizeof(row));
+        }
+        for (int x = 0; x < 1920; x++) {
+            uint32_t v = le32_to_cpu(row[x]);
+            if (v >> 24) {
+                ch_blend_pixel(&dst[x], v >> 16, v >> 8, v, v >> 24,
+                               p->premultiply);
+            }
+        }
+    }
+    s->osd_valid = !video;
+    if (last >= first) {
+        dpy_gfx_update(s->con, 0, first, 1920, last - first + 1);
+    }
+}
+
 static void ch_display_update(void *opaque)
 {
     ChDisplayState *s = opaque;
@@ -479,6 +525,18 @@ static void ch_display_update(void *opaque)
         }
     }
 
+    /* Stock firmware doubles both axes for its UHD panel. Avoid software
+     * upscaling on desktop; SDL/GTK can scale the finished image instead. */
+    if (s->native_ui && width == 3840 && height == 2160) {
+        width /= 2;
+        height /= 2;
+        for (size_t i = 0; i < n; i++) {
+            planes[i].dst_x /= 2;
+            planes[i].dst_y /= 2;
+            planes[i].dst_w = (planes[i].dst_w + 1) / 2;
+            planes[i].dst_h = (planes[i].dst_h + 1) / 2;
+        }
+    }
     if (width != s->width || height != s->height) {
         qemu_console_resize(s->con, width, height);
         s->width = width;
@@ -486,15 +544,19 @@ static void ch_display_update(void *opaque)
         s->last_signature = 0;
     }
 
-    /* Rendering is host CPU intensive at 1080p/2160p. Keep the console live
-     * but throttle full framebuffer composition; geometry/register changes
-     * still force an immediate redraw. Screenshots can use a forced update by
-     * changing CH_DISPLAY_FORCE or waiting for the next interval. */
+    bool native = n == 1 && width == 1920 && height == 1080 &&
+                  planes[0].fmt == GOP_FMT_ARGB8888 && planes[0].pixel_alpha &&
+                  !planes[0].src_x && !planes[0].src_y &&
+                  !planes[0].dst_x && !planes[0].dst_y &&
+                  planes[0].pitch >= 1920 * 4 &&
+                  planes[0].src_w == 1920 && planes[0].src_h == 1080 &&
+                  planes[0].dst_w == 1920 && planes[0].dst_h == 1080;
     if (sig == s->last_signature &&
-        now - s->last_redraw_ns < 200 * 1000 * 1000) {
+        now - s->last_redraw_ns < (native ? 30 : 200) * SCALE_MS) {
         return;
     }
     if (sig != s->last_signature) {
+        s->osd_valid = false;
         for (size_t i = 0; i < n; i++) {
             ChGwinPlane *p = &planes[i];
             qemu_log_mask(LOG_UNIMP,
@@ -522,8 +584,34 @@ static void ch_display_update(void *opaque)
     uint32_t *fb = surface_data(surface);
     int stride = surface_stride(surface) / 4;
 
+    /* FFmpeg publishes complete frames by rename. A mapping owns the old
+     * inode until composition finishes, even if the producer races ahead. */
+    g_autoptr(GMappedFile) frame = NULL;
+    const uint32_t *video = NULL;
+    const char *path = ch_video_frame();
+    if (path &&
+        (width == 1920 || width == 3840) && height * 16 == width * 9) {
+        frame = g_mapped_file_new(path, false, NULL);
+        if (frame && g_mapped_file_get_length(frame) == 1920 * 1080 * 4) {
+            video = (const uint32_t *)g_mapped_file_get_contents(frame);
+        }
+    }
+    if (native) {
+        ch_native_update(s, &planes[0], fb, stride, video);
+        return;
+    }
+    s->osd_valid = false;
     for (int y = 0; y < height; y++) {
-        memset(fb + (size_t)y * stride, 0, width * 4);
+        uint32_t *dst = fb + (size_t)y * stride;
+        if (!video) {
+            memset(dst, 0, width * 4);
+        } else if (width == 1920) {
+            memcpy(dst, video + y * 1920, width * 4);
+        } else {
+            for (int x = 0; x < width; x++) {
+                dst[x] = video[(y / 2) * 1920 + x / 2];
+            }
+        }
     }
     for (size_t i = 0; i < n; i++) {
         ch_render_plane(s, &planes[i], fb, stride, height);
@@ -549,6 +637,7 @@ void ch_display_init(MachineState *ms)
         return;
     }
     ch_display = g_new0(ChDisplayState, 1);
+    ch_display->native_ui = g_getenv("CH_NATIVE_UI") != NULL;
     ch_display->riu = ch_riu_regs;
     ch_display->con = graphic_console_init(NULL, 0, &ch_display_ops,
                                            ch_display);

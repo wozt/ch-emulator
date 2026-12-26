@@ -1,14 +1,19 @@
-# CHiQ GPU bridge prototype
+# CHiQ GPU bridge
 
-This directory contains the userspace GPU bridge for the emulator.  It
-intentionally does not try to reverse-engineer the Mali Utgard command stream.
-Instead, a soft-float ARM guest shim exposes the EGL/GLES ABI that stock
-applications expect from `/mslib/libMali.so`, then forwards those calls to a
-host process over the QEMU user-network host address (`10.0.2.2`).
+This directory contains the userspace GPU bridge for the emulator. It does
+not reverse-engineer or execute the Mali Utgard command stream. A soft-float
+ARM guest shim exposes the EGL/GLES ABI that stock applications expect from
+`/mslib/libMali.so`, then forwards those calls to a host process over the QEMU
+user-network host address (`10.0.2.2` by default).
 
-The current host backend executes the calls with Mesa EGL/GLES.  The wire
-protocol is independent of that choice: a Vulkan/Zink backend can replace the
-host renderer later without changing the guest ABI.
+The host backend executes real rendering with Mesa EGL/GLES. The wire protocol
+is independent of that choice: another host renderer can replace Mesa later
+without changing the guest ABI.
+
+The detailed architecture, compatibility inventory, limitations and test plan
+are maintained in [../docs/gpu-bridge.md](../docs/gpu-bridge.md). The separate
+Mali-470 register facade is documented in
+[../docs/mali470-emulation.md](../docs/mali470-emulation.md).
 
 ## Build
 
@@ -21,83 +26,105 @@ Outputs are local-only files under `gpu-bridge/build/`:
 - `ch-gpu-host`: host rendering server, default TCP port 18347;
 - `libMali.so`/`libEGL.so`: ARM soft-float guest shim.
 
-## Manual validation in a running emulator
+## Host-side tests and benchmark
+
+The main integration tests run without a television and without X11 by using
+Mesa's surfaceless platform:
 
 ```sh
-gpu-bridge/build/ch-gpu-host 18347 &
-cat gpu-bridge/build/libMali.so |
-  ssh -i ~/.ssh/tv_chiq_key -p 2322 root@127.0.0.1 \
-    'cat >/tmp/libMali.so; chmod 755 /tmp/libMali.so; mount --bind /tmp/libMali.so /mslib/libMali.so'
+python3 -m unittest tests.test_gpu_bridge -v
 ```
 
-The bind mount is runtime-only and does not modify the read-only MSLIB
-partition or the backing eMMC image.  Applications already running must be
-restarted before they see the replacement library.
+They cover protocol framing, EGL initialization, context recreation, malformed
+payload rejection, shader compilation/linking, VBO triangle rendering, alpha
+blending, scissor clipping and tightly packed texture upload.
 
-For browser validation prefer the delayed helper:
+A small readback-path benchmark is also provided:
+
+```sh
+python3 gpu-bridge/bench_host.py --frames 300 --width 512 --height 512
+```
+
+Final paired measurements on the Debian 13/RX 6600 development machine are
+recorded in `docs/gpu-bridge.md`. They show overlapping distributions rather
+than a statistically reliable end-to-end improvement; the defensible result is
+the structural removal of copies and large per-frame allocations.
+
+It measures the synchronous host readback/transfer path. It is not a GPU
+benchmark and does not measure the final DirectFB copy inside the emulator.
+
+## Injection into a running emulator
+
+Use the delayed helper:
 
 ```sh
 gpu-bridge/inject-late.sh /tmp/ch-gfx-debug/uart.log
 ```
 
-It waits for `Join success(SrafBrowserEngine)` before bind-mounting the shim.
-This avoids early system EGL users while still preceding the Chromium GPU
-process.  The helper is required because Chromium dlopens the absolute path
-`/mslib/libEGL.so` (a symlink to `libMali.so`), so `LD_LIBRARY_PATH` cannot
-scope the override to the browser.  A clean validation boot using this helper
-showed no `graphics_system` abort and reached the visible 404 page with 20
-swaps, 401 `glDrawElements` calls and 73.7 MiB of frame readback.
+The helper waits for `Join success(SrafBrowserEngine)` by default, uploads the
+shim through SSH, bind-mounts it over `/mslib/libMali.so`, verifies that the
+bind is visible, and refuses to inject a second time unless requested. Useful
+environment variables are:
+
+- `CH_SSH_PORT` (default `2322`) and `CH_SSH_KEY`;
+- `CHGP_TARGET_PATTERN` — alternate readiness pattern;
+- `CHGP_WAIT_TIMEOUT` — readiness timeout in seconds;
+- `CHGP_FORCE_REINJECT=1` — replace an existing active shim;
+- `CHGP_CHECK_ONLY=1` — report whether the shim is active without changing it.
+
+The bind mount is runtime-only and does not modify the read-only MSLIB
+partition or the backing eMMC image. Applications already running must be
+restarted before they see the replacement library. Injection timing matters:
+injecting too early can affect system graphics processes that initialize EGL
+before the browser.
+
+## Runtime diagnostics
+
+Host server:
+
+- `CHGP_HOST_VERBOSE=1` — verbose first-use/EGL diagnostics;
+- `CHGP_HOST_STATS=1` — periodic operation and readback statistics.
+
+Guest shim:
+
+- `CHGP_SHIM_VERBOSE=1` or `CHGP_DEBUG=1` — verbose per-call diagnostics;
+- `CHGP_SHIM_STATS=1` — presentation timing every 60 frames;
+- `CHGP_NO_DIRECT_PRESENT=1` — disable DirectFB presentation for A/B tests;
+- `CHGP_HOST` / `CHGP_PORT` — override the backend address.
+
+The shim also appends coarse progress milestones to `/tmp/ch-gpu-shim.status`
+inside the guest: backend connection, EGL initialization, context creation,
+surface creation, first swap and first successful DirectFB presentation.
+`CHGP_CHECK_ONLY=1 ./gpu-bridge/inject-late.sh` prints that file when it is
+available. This is a diagnostic journal, not proof that every later frame is
+correct.
 
 ## Browser milestone
 
-The bridge now covers the EGL/GLES2 entry points needed by the stock Chromium
-47 based Sraf browser: contexts, window/pbuffer surfaces, shaders, programs,
-buffers, textures, vertex state, draw calls, common queries and the EGL sync
-and image symbols enumerated at startup.
-
-A clean boot with early shim injection and an APM-launched browser reached the
-visible rendering milestone.  Launching `Sraf OpenBrowser` through the stock
-application manager started `Sraf_Monitor Openinet`, loaded `sraf://web/`,
-created a renderer process, and displayed Chromium's network error page
-(`404 / Page not found`, caused by the emulator having no access to that
-external service).  The page was animated; two framebuffer captures differed
-by more than 500k pixels.
-
-The host backend confirms that this was real GPU-side rendering rather than a
-DirectFB placeholder.  During page rendering it received shader compilation
-and linking, texture uploads, buffer uploads, `glDrawElements` batches and
-`eglSwapBuffers` calls.  With the experimental direct-present path disabled,
-the same browser remained blank and the only `glReadPixels` call was a 1x2
-capability probe, showing that Chromium does not provide its own framebuffer
-readback presentation path on this platform.
+A clean validation boot with delayed injection and an APM-launched browser
+previously reached the visible Chromium error page (`404 / Page not found`)
+with real host-rendered GLES work: shader compilation/linking, texture and
+buffer uploads, draw batches and swaps. The milestone demonstrated the bridge
+concept and DirectFB presentation path. It does not mean that all Chromium
+command-buffer features are implemented or that Mali hardware rendering is
+emulated.
 
 ## Presentation model
 
-The stock native EGL window handle is a DirectFB 1.4 `IDirectFBSurface`.
-The interface layout is the DirectFB 1.4 object layout:
-
-- slot 6: `GetSize`
-- slot 8: `GetPixelFormat`
-- slot 13: `Lock`
-- slot 15: `Unlock`
-- slot 16: `Flip`
-
-At `eglSwapBuffers`, the shim currently performs a host `glReadPixels`, copies
-the rows into the locked DirectFB back buffer in BGRA little-endian order, then
-unlocks and flips the surface.  This is intentionally simple and correct for
-validation, but it is expensive: one full-frame network readback plus an
-emulated-CPU copy.  It is a presentation milestone, not a performance target.
-`CHGP_NO_DIRECT_PRESENT=1` disables this path for A/B debugging.
+The stock native EGL window handle is a DirectFB 1.4 `IDirectFBSurface`. At
+`eglSwapBuffers`, the shim performs host `glReadPixels` in BGRA little-endian
+order, copies rows into the locked DirectFB back buffer, unlocks it and flips
+it. Large temporary allocations and staging copies have been reduced, but the
+path remains synchronous and expensive: one full-frame network readback plus
+an emulated-CPU copy. It is a correctness/validation path, not a performance
+target.
 
 ## Current limitations
 
-- The bind mount affects every process using `/mslib/libMali.so`.  Injection
-  timing still matters because some system graphics processes may initialize
-  EGL very early; injecting too early can make them abort before the browser
-  test starts.
-- The presentation path is synchronous and slow, especially at 1280x720 or
-  1920x1080 on a TCG emulator.
-- Chromium's mailbox/CHROMIUM texture extension path is only partially
-  covered; command-buffer warnings remain.
-- The host backend still serializes all GL work through one global lock and
-  does not implement zero-copy dma-buf/EGLImage presentation.
+- No zero-copy dma-buf/EGLImage presentation path exists.
+- Host GL work is serialized through one global mutex.
+- Chromium mailbox/command-buffer texture behaviour is incomplete.
+- Client-memory vertex arrays without VBOs are not fully supported.
+- Host objects can leak if a guest connection dies without destroying them.
+- The bridge is not a Mali-470 implementation; see
+  `docs/mali470-emulation.md` for the separate register facade.

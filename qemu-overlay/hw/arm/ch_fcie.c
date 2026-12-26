@@ -349,6 +349,52 @@ static bool ch_rpmb_respond(uint8_t *regs)
                                MEMTXATTRS_UNSPECIFIED, wire, len) == MEMTX_OK;
 }
 
+/* HomePortal links libMali before SSH is available. Seed the volatile
+ * user-area overlay, never the image. The stock MSLIB inode is one
+ * contiguous extent (p18 LBA 2091136, block 6509, 4 KiB blocks). */
+static void ch_emmc_overlay_gpu(void)
+{
+    const char *path = g_getenv("CH_GPU_SHIM");
+    const uint32_t lba = 2091136 + 6509 * 8;
+    const size_t size = 1516212;
+    const size_t span = ROUND_UP(size, 512);
+    g_autofree uint8_t *data = NULL;
+    g_autofree char *digest = NULL;
+    g_autoptr(GMappedFile) shim = NULL;
+    g_autoptr(GError) err = NULL;
+
+    if (!path || !*path) {
+        return;
+    }
+    data = g_malloc(span);
+    if (pread(ch_emmc_fd, data, span, (off_t)lba * 512) != span) {
+        warn_report("GPU bridge: cannot read stock libMali extent, skipping");
+        return;
+    }
+    digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256, data, size);
+    if (strcmp(digest, "140ce208d08eddbbe9afc7f5cc5eef1413e89e09756f9fec560944c8465b46fa")) {
+        warn_report("GPU bridge: not the stock libMali extent, leaving image as-is");
+        return;
+    }
+    shim = g_mapped_file_new(path, false, &err);
+    if (!shim) {
+        error_report("GPU bridge: %s", err->message);
+        exit(EXIT_FAILURE);
+    }
+    size_t len = g_mapped_file_get_length(shim);
+    const char *elf = g_mapped_file_get_contents(shim);
+    if (len < 52 || len > size || memcmp(elf, "\177ELF\1\1", 6) ||
+        lduw_le_p(elf + 16) != 3 || lduw_le_p(elf + 18) != 40) {
+        error_report("GPU bridge: expected an ARM32 shared object fitting libMali");
+        exit(EXIT_FAILURE);
+    }
+    /* Keep the inode size, pad the shorter ELF, preserve the sector tail. */
+    memcpy(data, elf, len);
+    memset(data + len, 0, size - len);
+    ch_emmc_cow_write(0, lba, data, span);
+    info_report("GPU bridge: stock libMali replaced in volatile eMMC overlay");
+}
+
 void ch_emmc_open(void)
 {
     const char *path = getenv("CH_EMMC_IMAGE");
@@ -364,6 +410,7 @@ void ch_emmc_open(void)
         exit(EXIT_FAILURE);
     }
     ch_emmc_sectors[0] = st.st_size / 512;
+    ch_emmc_overlay_gpu();
 
     /* Optional boot partitions (boot0/boot1) selected via EXT_CSD[179]. */
     for (unsigned p = 0; p < 2; p++) {

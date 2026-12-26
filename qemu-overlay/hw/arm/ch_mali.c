@@ -113,13 +113,17 @@ static void ch_mali_bank_zero(ChMaliState *s, hwaddr base, size_t size)
 
 static void ch_mali_pp_reset(ChMaliState *s, hwaddr base)
 {
+    uint32_t mask = ch_mali_reg_read(s, base + 0x1028);
     ch_mali_bank_zero(s, base, 0x1100);
+    ch_mali_reg_write(s, base + 0x1028, mask);
     ch_mali_reg_write(s, base + 0x1020, MALI_PP_IRQ_RESET_COMPLETED);
 }
 
 static void ch_mali_gp_reset(ChMaliState *s)
 {
+    uint32_t mask = ch_mali_reg_read(s, 0x2c);
     ch_mali_bank_zero(s, 0, 0x98);
+    ch_mali_reg_write(s, 0x2c, mask);
     ch_mali_reg_write(s, 0x24, MALI_GP_RESET_COMPLETED);
 }
 

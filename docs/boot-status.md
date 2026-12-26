@@ -1,4 +1,79 @@
-# Boot status — full secure chain boots; U-Boot reached; secure-auth frontier
+# Boot status — consolidated current state and history
+
+## 2026-12-26 — GPU bridge host server integrated into QEMU
+
+The host rendering server is no longer a separate process. It is compiled
+into the QEMU binary (`qemu-overlay/hw/arm/ch_gpuhost.c` glue plus the
+`gpu-bridge/host_server.c` core copied as `ch_gpuhost_server.c` by
+`tools/build.py`) and starts listening on port 18347 from machine init.
+Its lifecycle is now exactly the machine's, removing the failure class
+where the external server died or never started while the television kept
+running — which silently broke the SOURCE menu and every guest EGL client.
+`CH_GPU_BRIDGE=0` disables it, `CH_GPU_BRIDGE_PORT` overrides the port,
+`GPU_BRIDGE=external` in `tools/start.sh` keeps the legacy standalone
+binary path for older QEMU binaries, and a stub keeps the tree buildable
+without Mesa development files. Validated in a fresh boot: port 18347 is
+owned by the qemu-system-aarch64 process itself, the SOURCE menu renders,
+and the dfb2i test pattern presents through the in-process server.
+
+## Current consolidated status (documentation update, 2026-12-22)
+
+The stock chain is well beyond the old U-Boot frontier described in the early
+history below. Current validated state includes Linux userspace, network/SSH,
+DirectFB display composition, native-format IR input, partial USB Bluetooth
+and Wi-Fi facades, and a host-rendered GPU bridge for Chromium content.
+
+Key distinctions:
+
+- **Hardware validated on the physical TV** means measurements or driver facts
+  recorded from the real CHiQ U43H7L.
+- **QEMU emulation validated** means the stock guest software exercised the
+  emulated path end to end.
+- **Host-rendered graphics** means Mesa on the development machine rendered
+  pixels through the GPU bridge; this is not native Mali-470 rendering.
+- **Facade** means register/protocol progress is modelled without complete
+  hardware behaviour.
+
+Current graphics state:
+
+- GOP/GE/DirectFB composition is real QEMU display emulation and is sufficient
+  for the stock settings UI in major validated paths.
+- The userspace GPU bridge renders Chromium GLES2 content with the host GPU
+  and presents it into DirectFB surfaces. On 2026-12-23 it was validated end
+  to end with the real Sraf/Chromium GPU process: shaders linked, draws and
+  swaps completed, and the browser loading spinner was visible both in GL
+  readback and in the QEMU GOP screendump. The same-day follow-ups added
+  guest-shadowed `glMapBuffer*`/`glMapBufferRangeEXT` emulation, a backend
+  connect retry window (Chromium can initialize EGL before DHCP has
+  configured `eth0`), genuinely forwarded vertex array objects and conformant
+  discard/invalidate no-ops, and an asynchronous presentation worker that
+  offloads the DirectFB copy from the swap thread. With those in place
+  Chromium probes no missing entry point at all, renders through switched
+  VAOs with zero GL errors and now composites complete real web content —
+  validated with a styled browser error page visible both in GL readback and
+  in the QEMU screendump. It is documented in `docs/gpu-bridge.md`.
+- The Mali-470 model is only a register/scheduler facade. It does not execute
+  command lists or render frames. It is documented in
+  `docs/mali470-emulation.md`.
+
+Current boot/runtime caveats:
+
+- the boot is still slow under TCG even though the former ten-minute eMMC
+  timeout was fixed;
+- wireless support is partial and must not be treated as full radio emulation;
+- several userspace services and media paths remain incomplete;
+- host-side unit/integration tests do not by themselves validate a physical
+  television.
+
+The remainder of this file is the chronological investigation journal. Older
+sections are intentionally preserved, including statements that were correct
+only at that point in time. When they conflict with this consolidated summary,
+the summary and the linked topic documents take precedence.
+
+---
+
+## Historical journal
+
 
 The stock SBoot chain boots end-to-end on `ch-emulator-m7322` up to the
 U-Boot prompt `<< MStar >>#`. With `SEED_TEE=firmware/efuse-seed-tee.bin`
@@ -1414,3 +1489,46 @@ translucent dark rather than an opaque white strip, and transparent icon and
 radio-button artwork renders correctly (speaker, Radio, subtitle, football
 and settings glyphs). This confirms that the remaining pre-Mali menu problems
 were in the 2D GE/GOP pipeline, not missing 3D acceleration.
+
+## Interactive debugging session (2025-12-24) — mire, source key, GPU autostart
+
+### Root causes found and fixed
+
+1. **dfb2i test pattern (mire) failed with relocation error**: the GPU bridge
+   shim's pthread references (`pthread_once`, `pthread_create`, ...) were
+   bound to a verneed entry naming **libc.so.6** because the host glibc >= 2.34
+   keeps pthread symbols inside libc. The guest glibc 2.18 keeps them in
+   **libpthread.so.0** and its loader fails the lookup even though the shim
+   already had `DT_NEEDED libpthread.so.0` (patchelf) — LD_PRELOADing
+   libpthread masked the problem. **Fix (gpu-bridge/build.sh)**: link the shim
+   against the real guest `libpthread-2.18.so` (copied to
+   `gpu-bridge/tvlib-link/libpthread.so` from chiqtvhack `buildenv/tvlib`), so
+   the verneed correctly names `libpthread.so.0`. Validated live: dfb2i now
+   starts with no LD_PRELOAD, `egl dpy idx=0 win idx=0`, and the rainbow test
+   pattern renders on screen. The fixed shim (md5 0708923f2c3d45bdb8dde17b…)
+   is deployed in the disposable image `/mslib/libMali.so` (needed
+   `mount -o remount,rw /mslib`; busybox `cp` cannot overwrite, use
+   `cat new > existing`).
+2. **Nothing GPU accelerated ever worked in interactive sessions**: start.sh
+   never launched the host GPU bridge server — the shim connects to
+   10.0.2.2:18347 (CHGP_DEFAULT_PORT) and silently failed. **Fix**: start.sh
+   now auto-starts `gpu-bridge/build/ch-gpu-host` (env overrides GPU_BRIDGE,
+   GPU_BRIDGE_PORT, GPU_BRIDGE_LOG), skips when the port is already served,
+   kills it on exit.
+3. **"SOURCE key (104) doesn't open the source menu" — wrong key**: keycode
+   104 is the **Netflix** button (NEC 0x58), hijacked by irserv to launch
+   dfb2i. The real SOURCE button is NEC 0x14 → keycode 79. Validated in the
+   emulator: injecting 0x14 opens the full source menu (Apps row + MEDIA /
+   DTV / ATV / HDMI1 / HDMI2 / HDMI3 / AV row) and dfb2i's own key overlay
+   shows "SOURCE #79 KEY 79", proving the whole IR → irserv → uinput path.
+4. **Chromium covers the TV UI in the autobrowser image**: killing the
+   browser processes reveals the real chicken UI (e.g. the "Signal faible ou
+   absent" HDMI3 no-signal screen). Keys were never broken — the browser
+   layer was just composited on top.
+
+### Guest gotchas
+- busybox `timeout` is broken/absent: don't use it; dfb2i has `--time N`.
+- `nohup` doesn't exist; use `cmd &`.
+- The emulator boot AUTO_SWITCHes to HDMI3 at boot (AUTO_TEST) — the UI
+  starts on the no-signal screen, which is exactly the M2 test bed.
+

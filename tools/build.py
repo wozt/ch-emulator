@@ -2,6 +2,7 @@
 """Prepare an isolated QEMU checkout and build the local overlay."""
 import argparse
 import hashlib
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -12,17 +13,33 @@ BUILD = ROOT / 'build/qemu'
 TAG = 'v9.2.4'
 URL = 'https://gitlab.com/qemu-project/qemu.git'
 BOARD_SOURCES = ('ch_emulator.c', 'ch_fcie.c', 'ch_crypto.c',
-                 'ch_xiu.c', 'ch_timer.c', 'ch_display.c', 'ch_ge.c', 'ch_jpeg.c', 'ch_mali.c', 'ch_m7322.c')
+                 'ch_xiu.c', 'ch_timer.c', 'ch_display.c', 'ch_ge.c', 'ch_jpeg.c', 'ch_mali.c', 'ch_m7322.c',
+                 'ch_gpuhost.c')
 LINE = ("arm_ss.add(when: 'CONFIG_PL011', if_true: files(%s))\n"
         % ', '.join(repr(s) for s in BOARD_SOURCES))
 ANCHOR = "hw_arch += {'arm': arm_ss}"
 LEGACY_LINE = ("arm_ss.add(when: 'CONFIG_PL011', if_true: files('ch_emulator.c'))\n")
+
+# Integrated GPU bridge host server (see qemu-overlay/hw/arm/ch_gpuhost.c).
+# The server core is copied verbatim from gpu-bridge/ into the vendor tree;
+# when Mesa EGL/GLES development files are missing a stub keeps the machine
+# buildable and guest EGL simply never works, exactly like a missing server.
+GPU_SNIP = """ch_gpu_egl_dep = dependency('egl', required: false)
+ch_gpu_gles_dep = dependency('glesv2', required: false)
+if ch_gpu_egl_dep.found() and ch_gpu_gles_dep.found()
+  arm_ss.add(when: 'CONFIG_PL011', if_true: files('ch_gpuhost_server.c'))
+  arm_ss.add(ch_gpu_egl_dep, ch_gpu_gles_dep)
+else
+  arm_ss.add(when: 'CONFIG_PL011', if_true: files('ch_gpuhost_stub.c'))
+endif
+"""
+
 OVERLAY_DIR = ROOT / 'qemu-overlay/hw/arm'
 CORE_PATCH = ROOT / 'qemu-overlay/patches/ch-core.patch'
 
 
-def run(*cmd, cwd=None):
-    subprocess.run(cmd, cwd=cwd, check=True)
+def run(*cmd, cwd=None, env=None):
+    subprocess.run(cmd, cwd=cwd, check=True, env=env)
 
 
 def install_overlay(source, overlay_dir):
@@ -165,6 +182,93 @@ def install_overlay(source, overlay_dir):
             )
         )
 
+    install_gpu_host(source)
+
+
+def install_gpu_host(source):
+    """Copy the GPU bridge server core into the vendor tree and wire meson.
+
+    The server sources stay single-owned by gpu-bridge/; the copies are
+    refreshed on every build so fixes propagate to both the standalone
+    binary and the QEMU-integrated server.
+    """
+    gpu = ROOT / 'gpu-bridge'
+    gen = gpu / 'build' / 'generated_ops.h'
+    if not gen.exists():
+        run('python3', 'gen_gles.py', cwd=gpu)
+    arm = source / 'hw/arm'
+    copies = (
+        (gpu / 'host_server.c', 'ch_gpuhost_server.c'),
+        (gpu / 'protocol.h', 'protocol.h'),
+        (gen, 'generated_ops.h'),
+        (gpu / 'build' / 'generated_host.inc', 'generated_host.inc'),
+    )
+    for src, name in copies:
+        data = src.read_bytes()
+        dest = arm / name
+        if not dest.exists() or dest.read_bytes() != data:
+            dest.write_bytes(data)
+    stub = arm / 'ch_gpuhost_stub.c'
+    stub_data = (b'/* Fallback when Mesa EGL/GLES development files are missing: '
+                 b'the machine still builds, guest EGL never connects. */\n'
+                 b'#include <stdint.h>\n'
+                 b'int ch_gpu_host_start(uint16_t port)\n'
+                 b'{\n    (void)port;\n    return -1;\n}\n')
+    if not stub.exists() or stub.read_bytes() != stub_data:
+        stub.write_bytes(stub_data)
+
+    meson = arm / 'meson.build'
+    text = meson.read_text()
+    # Remove the original anchor-adjacent injection if a build placed it
+    # there: it collides with the ch-core.patch context. Appending at the
+    # end is safe because source sets are mutable objects applied only
+    # later, when the target meson files are processed.
+    text = text.replace(GPU_SNIP + ANCHOR, ANCHOR)
+    if GPU_SNIP not in text:
+        if not text.endswith('\n'):
+            text += '\n'
+        text += '\n' + GPU_SNIP
+    meson.write_text(text)
+
+
+def prepare_local_slirp(source, build):
+    """Build the exact libslirp wrap when only the runtime library exists.
+
+    QEMU 9.2 looks up slirp exclusively through pkg-config. Debian systems can
+    have libslirp0 installed without the development package, which otherwise
+    produces a successful but networkless qemu-system-aarch64 binary.
+    """
+    probe = subprocess.run(['pkg-config', '--exists', 'slirp'])
+    if probe.returncode == 0:
+        return None
+
+    wrap = source / 'subprojects/slirp.wrap'
+    text = wrap.read_text()
+    url = re.search(r'^url\s*=\s*(\S+)', text, re.MULTILINE).group(1)
+    revision = re.search(r'^revision\s*=\s*(\S+)', text, re.MULTILINE).group(1)
+    checkout = source / 'subprojects/slirp'
+    if not checkout.exists():
+        run('git', 'clone', '--depth', '1', url, str(checkout))
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout,
+                                   text=True).strip()
+    if head != revision:
+        run('git', 'fetch', '--depth', '1', 'origin', revision, cwd=checkout)
+        run('git', 'checkout', revision, cwd=checkout)
+
+    slirp_build = build / 'libslirp-build'
+    prefix = build / 'libslirp-install'
+    pc_candidates = sorted(prefix.glob('lib*/**/pkgconfig/slirp.pc'))
+    if not pc_candidates:
+        if not (slirp_build / 'build.ninja').exists():
+            run('meson', 'setup', str(slirp_build), str(checkout),
+                '--prefix', str(prefix))
+        run('ninja', '-C', str(slirp_build))
+        run('meson', 'install', '-C', str(slirp_build))
+        pc_candidates = sorted(prefix.glob('lib*/**/pkgconfig/slirp.pc'))
+    if not pc_candidates:
+        raise RuntimeError('local libslirp build did not produce slirp.pc')
+    return pc_candidates[0].parent
+
 
 def install_core_patch(source, patch_path):
     """Apply surgical edits to upstream QEMU sources (target/arm, system).
@@ -205,9 +309,13 @@ def main():
     if args.prepare_only:
         return
     BUILD.mkdir(parents=True, exist_ok=True)
+    slirp_pkgconfig = prepare_local_slirp(SOURCE, BUILD)
     if not (BUILD / 'build.ninja').exists():
+        env = os.environ.copy()
+        if slirp_pkgconfig:
+            env['PKG_CONFIG_PATH'] = str(slirp_pkgconfig)
         run(str(SOURCE / 'configure'), '--target-list=aarch64-softmmu',
-            '--disable-werror', '--disable-docs', cwd=BUILD)
+            '--disable-werror', '--disable-docs', cwd=BUILD, env=env)
     run('ninja', cwd=BUILD)
     run(str(BUILD / 'qemu-system-aarch64'), '-machine', 'help')
 

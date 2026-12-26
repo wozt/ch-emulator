@@ -1,13 +1,56 @@
-diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index 490234b..226b4f5 100644
---- a/hw/arm/meson.build
-+++ b/hw/arm/meson.build
-@@ -72,4 +72,5 @@ system_ss.add(when: 'CONFIG_SX1', if_true: files('omap_sx1.c'))
- system_ss.add(when: 'CONFIG_VERSATILE', if_true: files('versatilepb.c'))
- system_ss.add(when: 'CONFIG_VEXPRESS', if_true: files('vexpress.c'))
+diff --git a/hw/char/serial.c b/hw/char/serial.c
+index b50a8a1..a1817e4 100644
+--- a/hw/char/serial.c
++++ b/hw/char/serial.c
+@@ -24,6 +24,7 @@
+  */
  
-+arm_ss.add(when: 'CONFIG_PL011', if_true: files('ch_emulator.c', 'ch_fcie.c', 'ch_crypto.c', 'ch_xiu.c', 'ch_timer.c', 'ch_display.c', 'ch_ge.c', 'ch_jpeg.c', 'ch_mali.c', 'ch_m7322.c'))
- hw_arch += {'arm': arm_ss}
+ #include "qemu/osdep.h"
++#include "qemu/log.h"
+ #include "qemu/bitops.h"
+ #include "hw/char/serial.h"
+ #include "hw/irq.h"
+@@ -139,8 +140,16 @@ static void serial_update_irq(SerialState *s)
+     s->iir = tmp_iir | (s->iir & 0xF0);
+ 
+     if (tmp_iir != UART_IIR_NO_INT) {
++        if (getenv("CH_SERIAL_TRACE") && (s->last_irq_trace & 1) == 0) {
++            qemu_log_mask(LOG_UNIMP, "ch-serialirq: RAISE iir=0x%02x\n", tmp_iir);
++        }
++        s->last_irq_trace |= 1;
+         qemu_irq_raise(s->irq);
+     } else {
++        if (getenv("CH_SERIAL_TRACE") && (s->last_irq_trace & 1) != 0) {
++            qemu_log_mask(LOG_UNIMP, "ch-serialirq: lower\n");
++        }
++        s->last_irq_trace &= ~1;
+         qemu_irq_lower(s->irq);
+     }
+ }
+@@ -601,6 +610,11 @@ static void serial_receive1(void *opaque, const uint8_t *buf, int size)
+ {
+     SerialState *s = opaque;
+ 
++    if (getenv("CH_SERIAL_TRACE")) {
++        qemu_log_mask(LOG_UNIMP, "ch-serialrx: n=%d b0=0x%02x fifo=%d ier=0x%02x\n",
++                      size, buf[0], (int)s->recv_fifo.num, s->ier);
++    }
++
+     if (s->wakeup) {
+         qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);
+     }
+diff --git a/include/hw/char/serial.h b/include/hw/char/serial.h
+index 942b372..e064f23 100644
+--- a/include/hw/char/serial.h
++++ b/include/hw/char/serial.h
+@@ -70,6 +70,7 @@ struct SerialState {
+ 
+     QEMUTimer *fifo_timeout_timer;
+     int timeout_ipending;           /* timeout interrupt pending state */
++    int last_irq_trace;
+ 
+     uint64_t char_transmit_time;    /* time to transmit a char in ticks */
+     int poll_msl;
 diff --git a/system/memory.c b/system/memory.c
 index 85f6834..d625881 100644
 --- a/system/memory.c
@@ -467,7 +510,7 @@ index 422445a..51e418c 100644
          return;
      }
 diff --git a/ui/gtk.c b/ui/gtk.c
-index bf9d3dd..26dab9d 100644
+index bf9d3dd..4397bc2 100644
 --- a/ui/gtk.c
 +++ b/ui/gtk.c
 @@ -31,6 +31,8 @@

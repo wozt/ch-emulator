@@ -41,6 +41,12 @@
 #                   gtk already embeds its own remote strip)
 #   GTK_REMOTE_ON_TOP 1 keeps the external GTK remote above other windows
 #                   (default: 0)
+#   GPU_BRIDGE      auto/1/0 starts the GPU bridge host server needed by
+#                   in-guest EGL/GLES apps (default: auto = on when the
+#                   ch-gpu-host binary exists; the shim connects to
+#                   10.0.2.2:18347 by default)
+#   CH_GPU_SHIM     guest ARM library for the stock eMMC volatile overlay
+#                   (default: gpu-bridge/build/libMali.so; empty disables)
 #
 # No timeout: Ctrl+C stops QEMU cleanly.
 set -eu
@@ -58,6 +64,12 @@ Display/input options:
   --headless          run without a video window or GTK remote
   --sdl               use the SDL video window and external GTK remote
   --gtk               use the GTK video window with its embedded remote strip
+  --4k                keep full UHD scanout instead of native desktop UI size
+  --hdmi1 FILE|test   loop a local video or a moving test pattern (FFmpeg)
+  --hdmi2 FILE|test   attach an independent HDMI2 source
+  --hdmi3 FILE|test   attach an independent HDMI3 source
+  --av FILE|test      experimental PAL composite input
+  --silent-inputs     disable audio decoding for video files
   --no-display        disable the video window but leave remote selection unchanged
   --remote            force the standalone GTK remote on
   --no-remote         disable the standalone GTK remote
@@ -99,6 +111,12 @@ missing_option_value()
 }
 
 cli_display_backend=
+hdmi1=
+hdmi2=
+hdmi3=
+av=
+input_audio=1
+full_panel=0
 cli_gtk_remote=
 cli_remote_on_top=
 cli_smp=
@@ -124,6 +142,23 @@ while [ "$#" -gt 0 ]; do
             ;;
         --gtk)
             cli_display_backend=gtk
+            ;;
+        --4k)
+            full_panel=1
+            ;;
+        --silent-inputs)
+            input_audio=0
+            ;;
+        --hdmi1|--hdmi2|--hdmi3|--av)
+            [ "$#" -ge 2 ] || missing_option_value "$1"
+            case "$1" in
+                --hdmi1) hdmi1=$2 ;;
+                --hdmi2) hdmi2=$2 ;;
+                --hdmi3) hdmi3=$2 ;;
+                --av) av=$2 ;;
+            esac
+            shift 2
+            continue
             ;;
         --no-display)
             cli_display_backend=none
@@ -247,11 +282,18 @@ if [ "$DISPLAY_BACKEND" = "auto" ]; then
     fi
 fi
 
+if [ "$full_panel" = 0 ] && [ "$DISPLAY_BACKEND" != none ]; then
+    export CH_NATIVE_UI=1
+fi
 mkdir -p "$(dirname "$TRACE_LOG")"
+video_pid=
+video_dir=
+audio_args=
 uart_logger_pid=
 uart_sock=
 monitor_sock_cleanup=
 remote_pid=
+gpu_host_pid=
 GTK_REMOTE=${cli_gtk_remote:-${GTK_REMOTE:-auto}}
 GTK_REMOTE_ON_TOP=${cli_remote_on_top:-${GTK_REMOTE_ON_TOP:-0}}
 UART_TIMESTAMP=${UART_TIMESTAMP:-1}
@@ -273,6 +315,15 @@ if [ -z "$SERIAL" ]; then
 fi
 cleanup_uart_logger()
 {
+    if [ -n "$video_pid" ]; then
+        kill "$video_pid" 2>/dev/null || true
+        wait "$video_pid" 2>/dev/null || true
+    fi
+    if [ -n "$video_dir" ]; then
+        rm -f "$video_dir"/*.bgra "$video_dir"/*.bgra.tmp "$video_dir"/*.bgra.pcm \
+            "$video_dir"/*.request "$video_dir"/*.reading "$video_dir"/*.status "$video_dir"/*.log
+        rmdir "$video_dir" || true
+    fi
     if [ -n "$uart_logger_pid" ]; then
         kill "$uart_logger_pid" 2>/dev/null || true
         wait "$uart_logger_pid" 2>/dev/null || true
@@ -284,11 +335,40 @@ cleanup_uart_logger()
         kill "$remote_pid" 2>/dev/null || true
         wait "$remote_pid" 2>/dev/null || true
     fi
+    if [ -n "$gpu_host_pid" ]; then
+        kill "$gpu_host_pid" 2>/dev/null || true
+        wait "$gpu_host_pid" 2>/dev/null || true
+    fi
     if [ -n "$monitor_sock_cleanup" ]; then
         rm -f "$monitor_sock_cleanup"
     fi
 }
 trap cleanup_uart_logger EXIT INT TERM
+
+if [ "$DISPLAY_BACKEND" = sdl ] || [ "$GTK_REMOTE" = 1 ] ||
+   [ -n "$hdmi1$hdmi2$hdmi3$av" ]; then
+    for src in "$hdmi1" "$hdmi2" "$hdmi3" "$av"; do
+        case "$src" in
+            ''|test|/dev/video*) ;;
+            *) [ -f "$src" ] || { echo "Video not found: $src" >&2; exit 1; } ;;
+        esac
+    done
+    video_dir=$(mktemp -d /dev/shm/ch-inputs.XXXXXXXX)
+    export CH_INPUT_DIR="$video_dir"
+    export CH_HDMI1_SOURCE="$hdmi1" CH_HDMI2_SOURCE="$hdmi2" CH_HDMI3_SOURCE="$hdmi3" CH_AV_SOURCE="$av"
+    if [ "$input_audio" = 1 ] && { [ -n "${CH_AUDIO_DRIVER:-}" ] || pactl info >/dev/null 2>&1; }; then
+        export CH_INPUT_AUDIO=1
+        audio_args="-audiodev ${CH_AUDIO_DRIVER:-pa},id=chvideo"
+    fi
+    for port in HDMI1 HDMI2 HDMI3 AV; do
+        export "CH_${port}_FRAME=$video_dir/$port.bgra"
+        if [ -n "$audio_args" ]; then
+            mkfifo "$video_dir/$port.bgra.pcm"
+        fi
+    done
+    python3 "$ROOT/tools/video_inputs.py" "$video_dir" "$hdmi1" "$hdmi2" "$hdmi3" "$av" &
+    video_pid=$!
+fi
 
 export CH_SRAM_SIZE=$SRAM_SIZE
 export CH_AES_EXPERIMENTAL=1
@@ -315,7 +395,7 @@ else
     monitor_args="-monitor none"
 fi
 
-args="-M ch-emulator-m7322 -accel tcg -m $QEMU_MEM -smp $SMP \
+args="-M ch-emulator-m7322 -accel tcg -m $QEMU_MEM -smp $SMP $audio_args \
     -display $DISPLAY_BACKEND $monitor_args \
     -serial $SERIAL -netdev user,id=ch-net0,hostfwd=tcp::${SSH_HOSTFWD_PORT}-:22 -no-reboot \
     -d unimp,guest_errors -D $TRACE_LOG \
@@ -356,6 +436,37 @@ if [ "$want_gtk_remote" = "1" ]; then
     else
         echo "warning: GTK remote requested but no display is available" >&2
     fi
+fi
+
+# GPU bridge: the host rendering server is integrated into the QEMU binary
+# (qemu-overlay/hw/arm/ch_gpuhost.c) since the standalone process repeatedly
+# died or never started while the machine kept running, silently breaking
+# every guest EGL client (SOURCE menu, test patterns, PIP renderer).
+# GPU_BRIDGE=external starts the legacy standalone server instead, e.g. when
+# running an older QEMU binary; GPU_BRIDGE=0 disables guest GPU rendering.
+GPU_BRIDGE=${GPU_BRIDGE:-auto}
+GPU_BRIDGE_PORT=${GPU_BRIDGE_PORT:-18347}
+GPU_HOST_BIN=$ROOT/gpu-bridge/build/ch-gpu-host
+if [ "$GPU_BRIDGE" = "external" ]; then
+    if [ ! -x "$GPU_HOST_BIN" ]; then
+        echo "warning: $GPU_HOST_BIN missing; run gpu-bridge/build.sh" >&2
+    elif ss -tln 2>/dev/null | grep -q ":$GPU_BRIDGE_PORT "; then
+        echo "note: GPU bridge port $GPU_BRIDGE_PORT already served; reusing it"
+    else
+        "$GPU_HOST_BIN" "$GPU_BRIDGE_PORT" >"${GPU_BRIDGE_LOG:-/tmp/ch-gpu-host.log}" 2>&1 &
+        gpu_host_pid=$!
+        echo "GPU bridge host server started (pid $gpu_host_pid, port $GPU_BRIDGE_PORT)"
+    fi
+fi
+if [ "$GPU_BRIDGE" != "0" ]; then
+    CH_GPU_SHIM=${CH_GPU_SHIM-"$ROOT/gpu-bridge/build/libMali.so"}
+    if [ -r "$CH_GPU_SHIM" ]; then
+        export CH_GPU_SHIM
+    elif [ -n "$CH_GPU_SHIM" ]; then
+        echo "warning: missing $CH_GPU_SHIM; run gpu-bridge/build.sh for the SOURCE menu" >&2
+    fi
+else
+    unset CH_GPU_SHIM
 fi
 
 # shellcheck disable=SC2086

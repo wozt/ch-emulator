@@ -147,6 +147,121 @@ static bool ch_crypto_sensitive(hwaddr offset, unsigned size)
 }
 
 /* Stateful experimental aperture; no silicon reset values are assumed. */
+/* Video-input register access logger (CH_VI_LOG). monaco banks are visible
+ * in the aperture both direct-encoded (byte = riubase) and spread-encoded
+ * (byte = riubase * 2); normalize to the canonical riubase byte and log
+ * accesses to the banks that form the HDMI/CVBS input path. Writes are
+ * always logged; reads are logged on first access and on value change,
+ * which captures detection state transitions without flooding on polls. */
+typedef struct {
+    uint32_t base;
+    uint32_t end;
+    const char *name;
+} ChViBank;
+
+static const ChViBank ch_vi_banks[] = {
+    { 0x101400, 0x101500, "MVOP" },
+    { 0x101a00, 0x101b00, "HDMI2" },
+    { 0x102500, 0x102600, "ADC_ATOP" },
+    { 0x102600, 0x102700, "ADC_DTOP" },
+    { 0x102700, 0x102800, "HDMI" },
+    { 0x102b00, 0x102d00, "MIIC" },
+    { 0x102e00, 0x103300, "SC" },
+    { 0x103500, 0x103600, "AFEC" },
+    { 0x103600, 0x103700, "COMB" },
+    { 0x103700, 0x103800, "VBI" },
+    { 0x103980, 0x103a00, "PATGEN" },
+    { 0x103b00, 0x104000, "VE" },
+    { 0x103d00, 0x103e00, "ADC_ATOPB" },
+    { 0x130000, 0x130400, "SCMEAS" },
+    { 0x110900, 0x110b00, "DVI0" },
+    { 0x170600, 0x170c00, "HDMISTAT0" },
+    { 0x170c00, 0x171200, "HDMISTAT1" },
+    { 0x171200, 0x171800, "HDMISTAT2" },
+    { 0x171800, 0x171e00, "HDMISTAT3" },
+    { 0x171e00, 0x173c00, "HDMIMEAS" },
+    { 0x110c00, 0x110d00, "ANA_MISC" },
+    { 0x111200, 0x111300, "ADC_DTOPB" },
+    { 0x111700, 0x111800, "HDCPKEY" },
+    { 0x113200, 0x113400, "DVI1" },
+    { 0x113400, 0x113600, "DVI2" },
+    { 0x113600, 0x113700, "DVIPS" },
+    { 0x113700, 0x113800, "DVI3" },
+    { 0x120e00, 0x120f00, "GOPD" },
+};
+
+static int ch_vi_log_active(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        enabled = g_getenv("CH_VI_LOG") != NULL;
+    }
+    return enabled;
+}
+
+/* Map an aperture byte offset to its canonical riubase byte, or 0 when the
+ * offset does not encode a video-input bank register. */
+static uint32_t ch_vi_canonical(hwaddr offset, const char **name)
+{
+    hwaddr cand[2] = { offset, offset / 2 };
+    unsigned c;
+
+    if (offset >= 0x200000) {
+        cand[0] = offset / 2;   /* spread encoding is the common case up there */
+        cand[1] = offset;
+    }
+    for (c = 0; c < 2; c++) {
+        uint32_t byte = (uint32_t)cand[c];
+        size_t i;
+
+        for (i = 0; i < ARRAY_SIZE(ch_vi_banks); i++) {
+            if (byte >= ch_vi_banks[i].base && byte < ch_vi_banks[i].end) {
+                *name = ch_vi_banks[i].name;
+                return byte;
+            }
+        }
+    }
+    return 0;
+}
+
+static uint64_t *ch_vi_last_read;   /* indexed by aperture byte / 2 */
+static uint8_t *ch_vi_read_seen;
+
+static void ch_vi_log_access(hwaddr offset, uint64_t value, unsigned size,
+                             bool is_write)
+{
+    const char *name = NULL;
+    uint32_t byte;
+    uint32_t idx;
+
+    if (!ch_vi_log_active()) {
+        return;
+    }
+    byte = ch_vi_canonical(offset, &name);
+    if (!byte) {
+        return;
+    }
+    idx = (uint32_t)offset / 2;
+    if (!is_write) {
+        if (!ch_vi_last_read) {
+            ch_vi_last_read = g_malloc0_n(CH_RIU_TEST_SIZE / 2,
+                                          sizeof(uint64_t));
+            ch_vi_read_seen = g_malloc0(CH_RIU_TEST_SIZE / 2);
+        }
+        if (ch_vi_read_seen[idx] &&
+            ch_vi_last_read[idx] == value) {
+            return;
+        }
+        ch_vi_read_seen[idx] = 1;
+        ch_vi_last_read[idx] = value;
+    }
+    qemu_log_mask(LOG_UNIMP,
+                  "ch-vi: %s %s+0x%03x off=0x%" HWADDR_PRIx
+                  " size=%u value=0x%" PRIx64 "\n",
+                  is_write ? "write" : "read ", name,
+                  (unsigned)(byte & 0xff), offset, size, value);
+}
+
 uint64_t ch_riu_state_read(void *opaque, hwaddr offset, unsigned size)
 {
     uint8_t *regs = opaque;
@@ -156,6 +271,7 @@ uint64_t ch_riu_state_read(void *opaque, hwaddr offset, unsigned size)
     for (i = 0; i < size; i++) {
         value |= (uint64_t)regs[offset + i] << (8 * i);
     }
+    ch_vi_log_access(offset, value, size, false);
     if (ch_crypto_sensitive(offset, size)) {
         return value;
     }
@@ -175,6 +291,7 @@ void ch_riu_state_write(void *opaque, hwaddr offset, uint64_t value,
     for (i = 0; i < size; i++) {
         regs[offset + i] = value >> (8 * i);
     }
+    ch_vi_log_access(offset, value, size, true);
     if (ch_crypto_sensitive(offset, size)) {
         return;
     }
