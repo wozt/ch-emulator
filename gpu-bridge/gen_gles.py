@@ -86,6 +86,11 @@ SPECS = [
 
 BASE = 1000
 
+# These generated passthroughs are renamed because guest_shim.c provides
+# hand-written wrappers with the public names (client-memory fixups).
+WRAPPED_IN_SHIM = {'glBindBuffer', 'glEnableVertexAttribArray',
+                   'glDisableVertexAttribArray', 'glDrawArrays', 'glDrawElements'}
+
 def opname(name):
     return 'CHGP_OP_' + name.upper()
 
@@ -100,7 +105,7 @@ def write_guest(out):
     for ret, name, args in SPECS:
         sig = ', '.join(f'{ct} {an}' for ct, _, an in args) or 'void'
         size = len(args) * 4
-        guest_name = 'chgp_generated_' + name if name == 'glBindBuffer' else name
+        guest_name = 'chgp_generated_' + name if name in WRAPPED_IN_SHIM else name
         parts.append(f'{ret} {guest_name}({sig})\n{{')
         if size:
             if ret == 'void':

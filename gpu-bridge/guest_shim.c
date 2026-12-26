@@ -2064,14 +2064,161 @@ void glVertexAttrib2fv(GLuint index, const GLfloat *values) { vertex_attrib_fv(i
 void glVertexAttrib3fv(GLuint index, const GLfloat *values) { vertex_attrib_fv(index, values, 3); }
 void glVertexAttrib4fv(GLuint index, const GLfloat *values) { vertex_attrib_fv(index, values, 4); }
 
-void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized,
-                           GLsizei stride, const void *pointer)
+static void forward_attrib_pointer(GLuint index, GLint size, GLenum type,
+                                   GLboolean normalized, GLsizei stride,
+                                   const void *pointer)
 {
     uint8_t req[24], *p = req;
     chgp_put32(&p, index); chgp_put32(&p, (uint32_t)size); chgp_put32(&p, type);
     chgp_put32(&p, normalized); chgp_put32(&p, (uint32_t)stride);
     chgp_put32(&p, (uint32_t)(uintptr_t)pointer);
     rpc_call_noreply(CHGP_OP_GL_VERTEX_ATTRIB_POINTER, req, 24);
+}
+
+/* Client-memory vertex arrays cannot cross the wire: a guest pointer is
+   meaningless in the host process and letting Mesa dereference it crashes
+   the renderer (observed as a SIGSEGV inside gallium memcpy during
+   glDrawArrays, which took the whole emulator down once the server was
+   embedded in QEMU). Track the attribute state and, at draw time, upload
+   the exact guest memory range into a scratch VBO and re-point the
+   attribute at it. The layout is copied verbatim, so the original stride
+   stays valid and the draw call itself is forwarded unchanged. */
+
+#define MAX_TRACKED_ATTRIBS 16
+#define GL_STREAM_DRAW_VALUE 0x88e0u
+
+struct client_attrib {
+    int enabled;
+    GLint size;
+    GLenum type;
+    GLboolean normalized;
+    GLsizei stride;
+    const void *pointer;
+    GLuint vbo;     /* ARRAY_BUFFER binding captured at pointer-set time */
+    GLuint scratch; /* lazily created upload VBO, host side */
+};
+
+static struct client_attrib client_attribs[MAX_TRACKED_ATTRIBS];
+static GLuint scratch_element_buffer;
+
+void chgp_generated_glEnableVertexAttribArray(GLuint index);
+void chgp_generated_glDisableVertexAttribArray(GLuint index);
+void chgp_generated_glDrawArrays(GLenum mode, GLint first, GLsizei count);
+void chgp_generated_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices);
+
+static unsigned gl_type_bytes(GLenum type)
+{
+    switch (type) {
+    case 0x1400: case 0x1401: return 1; /* BYTE, UNSIGNED_BYTE */
+    case 0x1402: case 0x1403: return 2; /* SHORT, UNSIGNED_SHORT */
+    case 0x140b: return 2;              /* HALF_FLOAT */
+    case 0x1404: case 0x1405: return 4; /* INT, UNSIGNED_INT */
+    case 0x1406: case 0x140c: return 4; /* FLOAT, FIXED */
+    default: return 0;
+    }
+}
+
+void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized,
+                           GLsizei stride, const void *pointer)
+{
+    if (index < MAX_TRACKED_ATTRIBS) {
+        struct client_attrib *a = &client_attribs[index];
+        a->size = size;
+        a->type = type;
+        a->normalized = normalized;
+        a->stride = stride;
+        a->pointer = pointer;
+        a->vbo = bound_array_buffer;
+    }
+    forward_attrib_pointer(index, size, type, normalized, stride, pointer);
+}
+
+void glEnableVertexAttribArray(GLuint index)
+{
+    chgp_generated_glEnableVertexAttribArray(index);
+    if (index < MAX_TRACKED_ATTRIBS) client_attribs[index].enabled = 1;
+}
+
+void glDisableVertexAttribArray(GLuint index)
+{
+    chgp_generated_glDisableVertexAttribArray(index);
+    if (index < MAX_TRACKED_ATTRIBS) client_attribs[index].enabled = 0;
+}
+
+/* Upload client-memory backing stores for the vertex range
+   [base_vertex, base_vertex + count) into scratch VBOs. Returns nonzero if
+   any client-memory attribute had to be fixed up. */
+static int fixup_client_attribs(GLint first, GLsizei count)
+{
+    GLuint restore = bound_array_buffer;
+    int touched = 0;
+    if (count <= 0) return 0;
+    for (GLuint i = 0; i < MAX_TRACKED_ATTRIBS; i++) {
+        struct client_attrib *a = &client_attribs[i];
+        unsigned tsz;
+        size_t elem, stride, bytes;
+        if (!a->enabled || a->vbo || !a->pointer) continue;
+        tsz = gl_type_bytes(a->type);
+        if (!tsz || a->size <= 0) continue;
+        elem = (size_t)a->size * tsz;
+        stride = a->stride > 0 ? (size_t)a->stride : elem;
+        bytes = stride * (size_t)(first + count - 1) + elem;
+        if (bytes > 64u * 1024u * 1024u) continue;
+        if (!a->scratch) glGenBuffers(1, &a->scratch);
+        if (!a->scratch) continue;
+        glBindBuffer(GL_ARRAY_BUFFER_VALUE, a->scratch);
+        glBufferData(GL_ARRAY_BUFFER_VALUE, (GLsizeiptr)bytes, a->pointer,
+                     GL_STREAM_DRAW_VALUE);
+        forward_attrib_pointer(i, a->size, a->type, a->normalized, a->stride, NULL);
+        touched = 1;
+    }
+    if (touched) glBindBuffer(GL_ARRAY_BUFFER_VALUE, restore);
+    return touched;
+}
+
+void glDrawArrays(GLenum mode, GLint first, GLsizei count)
+{
+    fixup_client_attribs(first, count);
+    chgp_generated_glDrawArrays(mode, first, count);
+}
+
+void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices)
+{
+    GLsizei vertex_count = count;
+    if (!bound_element_buffer && indices && count > 0) {
+        /* Client-memory indices: scan for the highest referenced vertex so
+           the attribute upload covers the real range, and upload the index
+           list itself into a scratch element buffer. */
+        GLuint max_index = 0;
+        GLsizei i;
+        for (i = 0; i < count; i++) {
+            GLuint v = 0;
+            if (type == 0x1401) v = ((const uint8_t *)indices)[i];
+            else if (type == 0x1403) v = ((const uint16_t *)indices)[i];
+            else if (type == 0x1405) v = ((const uint32_t *)indices)[i];
+            if (v > max_index) max_index = v;
+        }
+        vertex_count = (GLsizei)max_index + 1;
+        fixup_client_attribs(0, vertex_count);
+        {
+            unsigned isz = gl_type_bytes(type);
+            size_t bytes = isz ? (size_t)count * isz : 0;
+            if (bytes && bytes <= 64u * 1024u * 1024u) {
+                GLuint restore = bound_element_buffer;
+                if (!scratch_element_buffer) glGenBuffers(1, &scratch_element_buffer);
+                if (scratch_element_buffer) {
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER_VALUE, scratch_element_buffer);
+                    glBufferData(GL_ELEMENT_ARRAY_BUFFER_VALUE, (GLsizeiptr)bytes,
+                                 indices, GL_STREAM_DRAW_VALUE);
+                    chgp_generated_glDrawElements(mode, count, type, NULL);
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER_VALUE, restore);
+                    return;
+                }
+            }
+        }
+    }
+    fixup_client_attribs(0, vertex_count);
+    chgp_generated_glDrawElements(mode, count, type, indices);
 }
 
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,

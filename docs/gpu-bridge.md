@@ -530,3 +530,21 @@ validation of the physical television.
    that proof exists.
 5. Move the handwritten wire operations to explicit versioned structs or a
    generated schema while preserving backwards compatibility tests.
+
+## Client-memory vertex arrays (2026-12-26 fix)
+
+GLES2-era applications frequently pass client memory to
+`glVertexAttribPointer` without any VBO bound (the stock `tools/pip` I420
+renderer does this for its fullscreen quad). A guest pointer is meaningless
+in the host renderer process: Mesa dereferenced it during `glDrawArrays`
+and the host server died with SIGSEGV inside gallium — fatal for the whole
+emulator once the server was embedded into QEMU. The shim now tracks the
+attribute state and, at draw time, uploads the exact guest memory range
+into per-attribute scratch VBOs (refreshed on every draw, so later guest
+writes to the same memory are picked up) and re-points the attribute at
+offset zero before forwarding the draw unchanged. Client-memory index
+lists for `glDrawElements` are handled the same way after scanning them
+for the highest referenced vertex. Regression test:
+`test_client_memory_vertex_arrays_render_instead_of_crashing` in
+`tests/test_gpu_bridge.py`; validated end-to-end with the real `tools/pip`
+binary rendering 100+ frames in a 640x360 window inside the emulator.

@@ -590,6 +590,35 @@ class GpuBridgeIntegrationTests(unittest.TestCase):
         lib.glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels)
         return bytes(pixels)
 
+    def test_client_memory_vertex_arrays_render_instead_of_crashing(self):
+        # Regression test for the qemu SIGSEGV: pip's I420 renderer (and many
+        # GLES2-era apps) pass client memory to glVertexAttribPointer with no
+        # VBO bound. The shim must upload the vertex range into a scratch VBO
+        # at draw time instead of letting Mesa dereference the foreign pointer.
+        lib, _, _, _, width, height = self.shim_rendering_context()
+        program = self.shim_compile_program(lib)
+        location = lib.glGetAttribLocation(program, b'a_pos')
+        self.assertGreaterEqual(location, 0)
+        lib.glBindBuffer(GL_ARRAY_BUFFER, 0)
+        vertices = (ctypes.c_float * 9)(-1, -1, 0, 1, -1, 0, 0, 1, 0)
+        lib.glVertexAttribPointer(location, 3, GL_FLOAT, 0, 0,
+                                  ctypes.cast(vertices, ctypes.c_void_p))
+        lib.glEnableVertexAttribArray(location)
+        lib.glDrawArrays(GL_TRIANGLES, 0, 3)
+        pixels = (ctypes.c_ubyte * (width * height * 4))()
+        lib.glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels)
+        center = ((height // 2) * width + width // 2) * 4
+        self.assertEqual(tuple(bytes(pixels)[center:center + 4]), (0, 255, 0, 255))
+        self.assertEqual(lib.glGetError(), 0)
+        # A second draw after mutating the client memory must pick up the new
+        # data (the scratch VBO is refreshed per draw).
+        vertices[4] = 2.0  # push the bottom-right vertex off-screen
+        lib.glDrawArrays(GL_TRIANGLES, 0, 3)
+        lib.glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels)
+        right = ((height // 2) * width + (width - 2)) * 4
+        self.assertEqual(tuple(bytes(pixels)[right:right + 4]), (0, 0, 0, 0))
+        self.assertEqual(lib.glGetError(), 0)
+
     def test_guest_mapped_buffer_uploads_renderable_vertices(self):
         lib, _, _, _, width, height = self.shim_rendering_context()
         buffer = ctypes.c_uint()
